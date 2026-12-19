@@ -205,3 +205,56 @@ def reload_config() -> AppConfig:
     """Force reload — clears cache. Use when config changes at runtime."""
     get_config.cache_clear()
     return get_config()
+
+
+# ── Documented risk policy (CLAUDE.md § "Risk Rules") ────────────
+# CLAUDE.md states these as hard limits, but they are in fact read from
+# config.yaml (risk / live_risk), so the two can drift apart silently —
+# and did. These constants make the documented policy machine-checkable.
+#
+# Config may be STRICTER than the documented policy (a 6% stop is tighter
+# than the documented 7% ceiling, a 0.62 confidence floor is above the
+# documented 0.60). Anything LOOSER raises risk beyond what the project
+# documents and is reported by check_documented_risk_limits().
+DOCUMENTED_MAX_POSITION_PCT   = 0.05
+DOCUMENTED_MAX_CRYPTO_PCT     = 0.10
+DOCUMENTED_MAX_OPEN_POSITIONS = 5
+DOCUMENTED_MIN_CONFIDENCE     = 0.60
+DOCUMENTED_STOP_LOSS_PCT      = 0.07
+DOCUMENTED_DAILY_LOSS_LIMIT   = 0.02
+DOCUMENTED_MAX_DRAWDOWN_PCT   = 0.15
+
+
+def check_documented_risk_limits(config: Optional[AppConfig] = None) -> List[str]:
+    """
+    Compare the effective risk settings against the limits documented in CLAUDE.md.
+
+    Args:
+        config: Config to check. Defaults to the loaded config.
+
+    Returns:
+        One human-readable string per setting that is LOOSER than the documented
+        policy. An empty list means the effective settings comply.
+    """
+    cfg = config or get_config()
+    r = cfg.effective_risk
+    violations: List[str] = []
+
+    def _over(name: str, value: float, limit: float) -> None:
+        if value > limit:
+            violations.append(f"{name}={value} exceeds documented limit {limit}")
+
+    _over("max_position_pct", r.max_position_pct, DOCUMENTED_MAX_POSITION_PCT)
+    _over("max_crypto_pct", r.max_crypto_pct, DOCUMENTED_MAX_CRYPTO_PCT)
+    _over("max_open_positions", r.max_open_positions, DOCUMENTED_MAX_OPEN_POSITIONS)
+    _over("stop_loss_pct", r.stop_loss_pct, DOCUMENTED_STOP_LOSS_PCT)
+    _over("daily_loss_limit", r.daily_loss_limit, DOCUMENTED_DAILY_LOSS_LIMIT)
+    _over("max_drawdown_pct", r.max_drawdown_pct, DOCUMENTED_MAX_DRAWDOWN_PCT)
+
+    if r.min_confidence < DOCUMENTED_MIN_CONFIDENCE:
+        violations.append(
+            f"min_confidence={r.min_confidence} is below documented floor "
+            f"{DOCUMENTED_MIN_CONFIDENCE}"
+        )
+
+    return violations

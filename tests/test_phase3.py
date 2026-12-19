@@ -217,10 +217,12 @@ class TestLiveTraderRiskConfigCheck:
         assert check.passed is True
 
     def test_fails_when_position_size_too_large(self):
-        from src.config import AppConfig, RiskConfig, TradingConfig
+        # In live mode the preflight reads effective_risk, which is live_risk —
+        # setting the paper risk block would not be seen by the check at all.
+        from src.config import AppConfig, LiveRiskConfig, TradingConfig
         cfg = AppConfig(
             trading=TradingConfig(mode="live"),
-            risk=RiskConfig(max_position_pct=0.20),
+            live_risk=LiveRiskConfig(max_position_pct=0.25),
         )
         with patch("src.live.live_trader.reload_config", return_value=cfg):
             trader = LiveTrader()
@@ -229,10 +231,10 @@ class TestLiveTraderRiskConfigCheck:
         assert "max_position_pct" in check.message
 
     def test_fails_when_min_confidence_too_low(self):
-        from src.config import AppConfig, RiskConfig, TradingConfig
+        from src.config import AppConfig, LiveRiskConfig, TradingConfig
         cfg = AppConfig(
             trading=TradingConfig(mode="live"),
-            risk=RiskConfig(min_confidence=0.30),
+            live_risk=LiveRiskConfig(min_confidence=0.30),
         )
         with patch("src.live.live_trader.reload_config", return_value=cfg):
             trader = LiveTrader()
@@ -630,3 +632,120 @@ class TestCloudWatchReporterBatching:
         result = reporter._put_metric_data([])
         assert result is True
         mock_cw.put_metric_data.assert_not_called()
+
+
+# ── AlpacaClient.wait_for_fill ────────────────────────────────────────────────
+
+class TestWaitForFill:
+    """A confirmed fill is the precondition for recording any exit."""
+
+    def _client(self):
+        from src.ingestion.alpaca_client import AlpacaClient
+        client = AlpacaClient.__new__(AlpacaClient)  # skip __init__ (needs API keys)
+        client._trading_client = MagicMock()
+        return client
+
+    def _order(self, status, filled_avg_price=None):
+        o = MagicMock()
+        o.status = status
+        o.filled_avg_price = filled_avg_price
+        return o
+
+    def test_returns_fill_price_when_filled(self):
+        client = self._client()
+        client._trading_client.get_order_by_id.return_value = self._order("filled", "123.45")
+        assert client.wait_for_fill("order-1", timeout_s=1, poll_s=0) == 123.45
+
+    def test_returns_none_when_rejected(self):
+        client = self._client()
+        client._trading_client.get_order_by_id.return_value = self._order("rejected")
+        assert client.wait_for_fill("order-1", timeout_s=5, poll_s=0) is None
+
+    def test_returns_none_when_canceled(self):
+        client = self._client()
+        client._trading_client.get_order_by_id.return_value = self._order("canceled")
+        assert client.wait_for_fill("order-1", timeout_s=5, poll_s=0) is None
+
+    def test_returns_none_when_never_fills(self):
+        client = self._client()
+        client._trading_client.get_order_by_id.return_value = self._order("new")
+        assert client.wait_for_fill("order-1", timeout_s=0, poll_s=0) is None
+
+    def test_partially_filled_is_not_a_fill(self):
+        client = self._client()
+        client._trading_client.get_order_by_id.return_value = self._order(
+            "partially_filled", "100.00"
+        )
+        assert client.wait_for_fill("order-1", timeout_s=0, poll_s=0) is None
+
+    def test_returns_none_without_order_id(self):
+        assert self._client().wait_for_fill("") is None
+
+    def test_survives_lookup_errors(self):
+        client = self._client()
+        client._trading_client.get_order_by_id.side_effect = RuntimeError("network")
+        assert client.wait_for_fill("order-1", timeout_s=0, poll_s=0) is None
+
+
+# ── Documented risk policy enforcement ────────────────────────────────────────
+
+class TestDocumentedRiskLimits:
+    """CLAUDE.md documents hard risk limits that are actually read from config.yaml.
+
+    check_documented_risk_limits() makes that drift detectable: config may be
+    stricter than the documented policy, never looser.
+    """
+
+    def _cfg(self, **live_overrides):
+        from src.config import AppConfig, LiveRiskConfig, TradingConfig
+        return AppConfig(
+            trading=TradingConfig(mode="live"),
+            live_risk=LiveRiskConfig(**live_overrides),
+        )
+
+    def test_compliant_config_reports_nothing(self):
+        from src.config import check_documented_risk_limits
+        cfg = self._cfg(
+            max_position_pct=0.05, max_open_positions=5,
+            min_confidence=0.60, stop_loss_pct=0.07,
+            daily_loss_limit=0.02, max_drawdown_pct=0.15,
+        )
+        assert check_documented_risk_limits(cfg) == []
+
+    def test_stricter_than_documented_is_allowed(self):
+        from src.config import check_documented_risk_limits
+        # Tighter stop, higher confidence bar, smaller positions — all safer
+        cfg = self._cfg(
+            max_position_pct=0.04, max_open_positions=3,
+            min_confidence=0.70, stop_loss_pct=0.06,
+            daily_loss_limit=0.015, max_drawdown_pct=0.08,
+        )
+        assert check_documented_risk_limits(cfg) == []
+
+    def test_oversized_position_cap_is_reported(self):
+        from src.config import check_documented_risk_limits
+        violations = check_documented_risk_limits(self._cfg(max_position_pct=0.10))
+        assert any("max_position_pct" in v for v in violations)
+
+    def test_too_many_open_positions_is_reported(self):
+        from src.config import check_documented_risk_limits
+        violations = check_documented_risk_limits(self._cfg(max_open_positions=7))
+        assert any("max_open_positions" in v for v in violations)
+
+    def test_confidence_floor_below_documented_is_reported(self):
+        from src.config import check_documented_risk_limits
+        violations = check_documented_risk_limits(self._cfg(min_confidence=0.55))
+        assert any("min_confidence" in v for v in violations)
+
+    def test_wider_stop_than_documented_is_reported(self):
+        from src.config import check_documented_risk_limits
+        violations = check_documented_risk_limits(self._cfg(stop_loss_pct=0.09))
+        assert any("stop_loss_pct" in v for v in violations)
+
+    def test_paper_mode_checks_the_paper_block(self):
+        from src.config import AppConfig, RiskConfig, TradingConfig, check_documented_risk_limits
+        cfg = AppConfig(
+            trading=TradingConfig(mode="paper"),
+            risk=RiskConfig(max_position_pct=0.30),
+        )
+        assert any("max_position_pct" in v for v in check_documented_risk_limits(cfg))

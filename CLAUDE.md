@@ -126,6 +126,16 @@ stock-ai-system/
 - Minimum confidence to trade: 0.60
 - Stop loss on every trade: 7% below entry price
 
+These limits are **not** hardcoded in practice — they are read from `config.yaml`
+(`risk:`, and `live_risk:` when `trading.mode = live`), so config can drift away
+from this policy. The limits above are mirrored as constants in `src/config.py`
+(`DOCUMENTED_*`), and `check_documented_risk_limits()` runs at startup to report
+any effective setting that is **looser** than this policy. Config may be stricter
+(a 6% stop is tighter than the 7% ceiling; a 0.62 confidence floor is above 0.60).
+The live overrides currently exceed this policy on position size and open
+positions — see the `live_risk` comments in `config.yaml` for the backtest that
+motivated them, and resolve the conflict before trusting either number.
+
 ### Data Rules
 - Historical backtest data: **always** from Polygon.io (adjusted=True)
 - Real-time signal data: Alpaca recent bars (last 60 days)

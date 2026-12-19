@@ -893,6 +893,100 @@ class TestOrderExecutorTrailingStop:
         assert executor.get_trailing_stop("FAKE") is None
 
 
+# ── Executor arms protection on entry ─────────────────────────────────────────
+
+def _buy_decision(ticker: str = "NVDA", **overrides) -> TradeDecision:
+    """A minimal approved BUY decision for executor tests."""
+    fields = dict(
+        timestamp=datetime.now(timezone.utc),
+        ticker=ticker,
+        direction="BUY",
+        strategy="momentum",
+        pattern="strong_roc_bull_regime",
+        confidence=0.70,
+        position_size_pct=0.05,
+        position_size_usd=500.0,
+        entry_price=100.0,
+        stop_loss_price=94.0,
+        stop_loss_pct=0.06,
+        trailing_stop_price=93.0,
+        trailing_stop_atr=3.0,
+        take_profit_price=112.0,
+        signal_reason="test",
+        llm_reasoning="",
+        llm_summary="test",
+        approved=True,
+        block_reason="",
+    )
+    fields.update(overrides)
+    return TradeDecision(**fields)
+
+
+class TestOrderExecutorArmsProtection:
+    """Every submitted BUY must get a trailing stop, whatever the caller does.
+
+    Alpaca rejects fractional GTC stop orders, so this in-memory stop is the only
+    protection these positions have.
+    """
+
+    @pytest.fixture
+    def executor(self):
+        from src.execution.order_executor import OrderExecutor
+        ex = OrderExecutor(dry_run=False)
+        # Don't touch the repo's real trailing_stops.json
+        ex._save_trailing_stops = MagicMock()
+        ex._save_take_profits   = MagicMock()
+        ex._save_cooldowns      = MagicMock()
+        ex._trailing_stops.clear()
+        ex._take_profits.clear()
+        # Safety/position gates depend on wall-clock market hours and live API state
+        ex._check_safety   = MagicMock(return_value="")
+        ex._check_position = MagicMock(return_value="")
+        return ex
+
+    def _wire_client(self, executor, fill_price=101.0):
+        client = MagicMock()
+        client.submit_market_order.return_value = {"order_id": "order-123"}
+        executor._get_client = MagicMock(return_value=client)
+        executor._poll_fill_price = MagicMock(return_value=fill_price)
+        return client
+
+    def test_buy_arms_trailing_stop_and_take_profit(self, executor):
+        self._wire_client(executor, fill_price=101.0)
+        result = executor.execute(_buy_decision())
+
+        assert result.status == "submitted"
+        state = executor.get_trailing_stop("NVDA")
+        assert state is not None, "a submitted BUY must leave a trailing stop armed"
+        # Armed at the real fill price, not the signal price
+        assert state["high_water"] == 101.0
+        assert state["atr"] == 3.0
+        assert executor.get_take_profit("NVDA") == 112.0
+
+    def test_buy_falls_back_to_signal_price_when_fill_unknown(self, executor):
+        self._wire_client(executor, fill_price=0.0)
+        executor.execute(_buy_decision())
+
+        state = executor.get_trailing_stop("NVDA")
+        assert state is not None
+        assert state["high_water"] == 100.0  # decision.entry_price
+
+    def test_sell_does_not_arm_a_trailing_stop(self, executor):
+        self._wire_client(executor)
+        executor.execute(_buy_decision(ticker="AMD", direction="SELL"))
+
+        assert executor.get_trailing_stop("AMD") is None
+
+    def test_failed_buy_arms_nothing(self, executor):
+        client = self._wire_client(executor)
+        client.submit_market_order.side_effect = RuntimeError("alpaca rejected")
+
+        result = executor.execute(_buy_decision())
+
+        assert result.status == "failed"
+        assert executor.get_trailing_stop("NVDA") is None
+
+
 # ── Take-Profit Tests ────────────────────────────────────────────────────────
 
 class TestRiskManagerTakeProfit:

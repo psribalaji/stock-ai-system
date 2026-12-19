@@ -228,6 +228,27 @@ class OrderExecutor:
             # Poll for actual fill price (market orders typically fill within 1s)
             fill_price = self._poll_fill_price(order_id)
 
+            # Arm protection for every submitted BUY, here rather than in the caller.
+            # Alpaca rejects fractional GTC stop orders, so the in-memory trailing stop
+            # checked by job_position_check is the only stop these positions get. Doing
+            # this in the executor means any entry path is protected, not just whichever
+            # script remembered to register it.
+            if decision.direction == "BUY":
+                try:
+                    self.register_trailing_stop(
+                        decision.ticker,
+                        fill_price or decision.entry_price,
+                        decision.trailing_stop_atr,
+                    )
+                    if decision.take_profit_price:
+                        self.register_take_profit(decision.ticker, decision.take_profit_price)
+                except Exception as reg_exc:
+                    # An unprotected position is a risk event — make it loud.
+                    logger.critical(
+                        f"[OrderExecutor] Could not arm trailing stop for {decision.ticker} "
+                        f"after BUY {order_id} — POSITION IS UNPROTECTED: {reg_exc}"
+                    )
+
             return self._make_result(decision, trade_id, qty=qty,
                                      status="submitted", order_id=order_id,
                                      fill_price=fill_price)
