@@ -230,8 +230,24 @@ Tests: tests/test_discovery.py
 Purpose: Automatically surface trending stocks NOT in the predefined universe.
 Flow: TrendScanner → StockScreener → UniverseManager → human approval → signal pipeline
 
+Sources, in ranking order (discovery.source_weights; highest first):
+- earnings (1.5) — recent EPS beats via Finnhub, confirmed where possible by an
+  improving analyst recommendation mix. Off by default
+  (discovery.earnings_scanner_enabled). One calendar call per scan plus at most
+  earnings_max_enrich_calls recommendation calls, to stay in the free tier.
+- strength (1.4) — near a 52-week high on above-average volume and outperforming
+  discovery.price_strength_benchmark over ~3 and ~6 months. Computed from stored
+  OHLCV with no API calls, so it only sees tickers whose history is already
+  stored. Off by default (discovery.price_strength_enabled).
+- news (1.0) — Finnhub mention velocity. movers (0.8) — Alpaca top gainers.
+- reddit (0.5) — ApeWisdom mention spikes. Deliberately the lowest-weighted
+  source: a small extra signal, never on its own a reason to buy.
+
 Key rules:
 - auto_approve is ALWAYS False — human clicks Approve in dashboard before any ticker trades
+  (NOTE: config.yaml currently sets this to true, contradicting this rule and the
+  False default in src/config.py. Unresolved — do not enable a new discovery
+  source without checking which behaviour is actually wanted.)
 - Approved tickers enter signal pipeline but still need confidence >= 0.60 to generate orders
 - All existing RiskManager rules apply to dynamically approved tickers
 - Reddit scanning degrades gracefully if PRAW not installed (logs warning, returns [])

@@ -151,6 +151,37 @@ class DiscoveryConfig(BaseModel):
     news_lookback_hours:  int        = 48
     auto_approve:         bool       = False  # True for paper trading, False for live
 
+    # ── Earnings momentum scanner (Finnhub) ──────────────────────
+    # Tickers that recently beat EPS estimates, optionally confirmed by an
+    # improving analyst recommendation mix. Opt-in: see config.yaml.
+    earnings_scanner_enabled:   bool  = False
+    earnings_lookback_days:     int   = 7
+    earnings_min_surprise_pct:  float = 5.0
+    earnings_max_enrich_calls:  int   = 10    # cap on recommendation_trends calls per scan
+    earnings_spike_cap:         float = 50.0  # cap a huge surprise so it can't dwarf the ranking
+
+    # ── Price strength scanner (stored OHLCV, no API calls) ──────
+    # Tickers near a 52-week high on above-average volume that are also
+    # outperforming the benchmark over ~3 and ~6 months. Opt-in.
+    price_strength_enabled:          bool  = False
+    price_strength_benchmark:        str   = "SPY"
+    price_strength_pct_of_52w_high:  float = 0.95   # close >= 95% of the 52w high
+    price_strength_min_volume_ratio: float = 1.2    # recent volume vs 50-bar average
+    price_strength_min_rel_3m:       float = 0.05   # +5pp vs benchmark over ~3 months
+    price_strength_min_rel_6m:       float = 0.10   # +10pp vs benchmark over ~6 months
+
+    # ── Candidate ranking ────────────────────────────────────────
+    # Multiplier applied to each source's raw signal when ranking candidates.
+    # Reddit chatter is deliberately the lowest-weighted source: it is a small
+    # extra signal, not a reason to buy. Unlisted sources default to 1.0.
+    source_weights: dict[str, float] = {
+        "earnings": 1.5,
+        "strength": 1.4,
+        "news":     1.0,
+        "movers":   0.8,
+        "reddit":   0.5,
+    }
+
 class AppConfig(BaseModel):
     trading: TradingConfig = Field(default_factory=TradingConfig)
     assets: AssetsConfig = Field(default_factory=AssetsConfig)
