@@ -473,6 +473,12 @@ class TradingScheduler:
                     if exit_price:
                         self.store.close_open_trade(ticker, exit_price, "broker_closed")
                         logger.info(f"[Scheduler] Broker-closed exit written for {ticker} @ ${exit_price:.2f}")
+                        # Drop stale protection for a position that is no longer held,
+                        # otherwise its trailing stop keeps "triggering" every cycle on
+                        # a position that cannot be sold.
+                        if self.executor is not None:
+                            self.executor.remove_trailing_stop(ticker)
+                            self.executor.remove_take_profit(ticker)
             except Exception as _bc_exc:
                 logger.debug(f"[Scheduler] Broker-closed check failed: {_bc_exc}")
 
@@ -492,13 +498,27 @@ class TradingScheduler:
                     )
                     try:
                         qty = float(p.qty)
-                        alpaca.submit_market_order(ticker, qty, "sell")
+                        order = alpaca.submit_market_order(ticker, qty, "sell")
+                        # Only record the exit once the broker confirms the fill, and at the
+                        # real fill price — an accepted-but-unfilled or rejected SELL would
+                        # otherwise be written to the audit log as a closed trade.
+                        fill_price = alpaca.wait_for_fill((order or {}).get("order_id", ""))
+                        if not fill_price:
+                            logger.error(
+                                f"[Scheduler] Hard stop SELL for {ticker} did not confirm a "
+                                f"fill — position still held, no exit recorded"
+                            )
+                            notify(
+                                f"⚠️ {ticker} stop-loss SELL did not fill — position still open",
+                                level="critical", ticker=ticker,
+                            )
+                            continue
                         notify(
-                            f"🛑 Stop loss hit: SELL {ticker} @ ${current_price:.2f} "
+                            f"🛑 Stop loss hit: SELL {ticker} @ ${fill_price:.2f} "
                             f"({unrealized_pct*100:.1f}%)",
                             level="stop", ticker=ticker,
                         )
-                        self.store.close_open_trade(ticker, current_price, "stop_loss")
+                        self.store.close_open_trade(ticker, fill_price, "stop_loss")
                         if self.executor is not None:
                             from datetime import timezone as _tz
                             self.executor._cooldown_exits[ticker] = datetime.now(_tz.utc)
@@ -525,8 +545,42 @@ class TradingScheduler:
             if price_map:
                 held_qty = {p.symbol: float(p.qty) for p in positions}
 
+                # Snapshot protection state BEFORE the triggers consume it. check_take_profits
+                # and update_trailing_stops delete their entry when they fire, so without this
+                # a SELL that never filled would leave the position open and untracked.
+                prior_stops = {t: dict(s) for t, s in trailing_stops.items()}
+                prior_tps   = dict(take_profits)
+
+                def _rearm(ticker: str, reason: str) -> None:
+                    """Restore trailing-stop/take-profit state after a SELL that didn't fill."""
+                    if self.executor is None:
+                        return
+                    try:
+                        if ticker in prior_stops:
+                            self.executor._trailing_stops[ticker] = prior_stops[ticker]
+                            self.executor._save_trailing_stops()
+                        if ticker in prior_tps:
+                            self.executor._take_profits[ticker] = prior_tps[ticker]
+                            self.executor._save_take_profits()
+                        logger.warning(
+                            f"[Scheduler] Re-armed {reason} protection for {ticker} — "
+                            f"SELL was not confirmed, will retry next cycle"
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            f"[Scheduler] Could not re-arm {reason} protection for {ticker}: {exc}"
+                        )
+
                 def _exit_position(ticker: str, price: float, reason: str, emoji: str) -> None:
-                    """Submit the SELL, notify, record the exit, and set cooldown."""
+                    """
+                    Submit the SELL and only record the exit once the broker confirms a fill.
+
+                    An exit is written to the audit log, notified and cooled down ONLY after
+                    Alpaca reports the SELL filled, at the real fill price. If the order
+                    fails, is rejected, or does not fill, the position is still open, so the
+                    trailing stop / take-profit is re-armed and the trigger is retried on the
+                    next cycle instead of being silently dropped.
+                    """
                     qty = held_qty.get(ticker)
                     if not qty:
                         logger.warning(
@@ -535,18 +589,33 @@ class TradingScheduler:
                         )
                         return
                     try:
-                        alpaca.submit_market_order(ticker, qty, "sell")
+                        order = alpaca.submit_market_order(ticker, qty, "sell")
+                        order_id = (order or {}).get("order_id", "")
                         logger.info(
                             f"[Scheduler] {reason} SELL submitted for {ticker}: "
-                            f"qty={qty} @ ~${price:.2f}"
+                            f"qty={qty} @ ~${price:.2f} | order_id={order_id}"
                         )
                     except Exception as sell_exc:
                         logger.error(f"[Scheduler] {reason} SELL FAILED for {ticker}: {sell_exc}")
+                        _rearm(ticker, reason)
                         return  # don't record an exit that didn't happen
 
-                    notify(f"{emoji} {ticker} {reason} @ ${price:,.2f}",
+                    fill_price = alpaca.wait_for_fill(order_id)
+                    if not fill_price:
+                        logger.error(
+                            f"[Scheduler] {reason} SELL for {ticker} did not confirm a fill "
+                            f"(order_id={order_id}) — position still held, no exit recorded"
+                        )
+                        notify(
+                            f"⚠️ {ticker} {reason} SELL did not fill — position still open",
+                            level="critical", ticker=ticker,
+                        )
+                        _rearm(ticker, reason)
+                        return
+
+                    notify(f"{emoji} {ticker} {reason} @ ${fill_price:,.2f}",
                            level="stop", ticker=ticker)
-                    self.store.close_open_trade(ticker, price, reason)
+                    self.store.close_open_trade(ticker, fill_price, reason)
                     if self.executor is not None:
                         from datetime import timezone as _tz
                         self.executor._cooldown_exits[ticker] = datetime.now(_tz.utc)

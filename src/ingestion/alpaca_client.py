@@ -242,6 +242,49 @@ class AlpacaClient:
         self._trading_client.submit_order(stop_order)
         logger.info(f"Stop loss attached: {ticker} @ ${stop_price:.2f}")
 
+    def wait_for_fill(
+        self, order_id: str, timeout_s: float = 15.0, poll_s: float = 1.0
+    ) -> Optional[float]:
+        """
+        Wait for a submitted order to fill and return its average fill price.
+
+        Used before recording any exit: a SELL that Alpaca accepted but has not
+        filled (or that was rejected/cancelled) must not be written to the audit
+        log as a closed trade.
+
+        Args:
+            order_id:  Alpaca order ID returned by submit_market_order.
+            timeout_s: Maximum seconds to wait for a fill.
+            poll_s:    Seconds between status polls.
+
+        Returns:
+            Average fill price if the order filled, otherwise None.
+        """
+        import time as _time
+
+        if not order_id:
+            return None
+        terminal_bad = {"canceled", "cancelled", "expired", "rejected", "suspended"}
+        deadline = _time.monotonic() + timeout_s
+        while True:
+            try:
+                order = self._trading_client.get_order_by_id(order_id)
+            except Exception as exc:
+                logger.warning(f"[AlpacaClient] wait_for_fill lookup failed for {order_id}: {exc}")
+                order = None
+            if order is not None:
+                status = str(getattr(order, "status", "")).lower()
+                if "filled" in status and "partially" not in status:
+                    if order.filled_avg_price is not None:
+                        return float(order.filled_avg_price)
+                if any(bad in status for bad in terminal_bad):
+                    logger.error(f"[AlpacaClient] Order {order_id} ended as {status} — no fill")
+                    return None
+            if _time.monotonic() >= deadline:
+                logger.error(f"[AlpacaClient] Order {order_id} not filled within {timeout_s:.0f}s")
+                return None
+            _time.sleep(poll_s)
+
     def get_last_filled_sell(
         self, ticker: str, after: Optional["datetime"] = None
     ) -> Optional[float]:

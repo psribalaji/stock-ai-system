@@ -556,3 +556,145 @@ class TestDashboardImport:
             spec.loader.exec_module(mod)
             assert "🟢" in mod._direction_color("BUY")
             assert "🔴" in mod._direction_color("SELL")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TradingScheduler — exits are only recorded when the broker confirms a fill
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _fake_position(symbol: str, qty: float = 2.0, entry: float = 100.0,
+                   current: float = 100.0, plpc: float = 0.0):
+    """Minimal stand-in for an Alpaca position object (all fields are strings)."""
+    p = MagicMock()
+    p.symbol = symbol
+    p.qty = str(qty)
+    p.avg_entry_price = str(entry)
+    p.current_price = str(current)
+    p.unrealized_plpc = str(plpc)
+    return p
+
+
+@pytest.fixture
+def scheduler_with_executor():
+    """Scheduler wired to a real OrderExecutor, with disk writes stubbed out."""
+    from src.execution.order_executor import OrderExecutor
+
+    store = MagicMock()
+    store.get_open_trade_entries.return_value = {}
+    executor = OrderExecutor(dry_run=True)
+    executor._save_trailing_stops = MagicMock()
+    executor._save_take_profits   = MagicMock()
+    executor._save_cooldowns      = MagicMock()
+    executor._trailing_stops.clear()
+    executor._take_profits.clear()
+    return TradingScheduler(
+        decision_engine=MagicMock(),
+        monitor=ModelMonitor(),
+        store=store,
+        executor=executor,
+    )
+
+
+def _run_position_check(scheduler, alpaca):
+    with patch("src.scheduler.scheduler._is_market_hours", return_value=True), \
+         patch("src.ingestion.alpaca_client.AlpacaClient", return_value=alpaca), \
+         patch("src.notifications.notify"):
+        scheduler.job_position_check()
+
+
+class TestPositionCheckExitConfirmation:
+    """Regression tests: phantom exits (logged sells that never happened).
+
+    An exit may only be written once Alpaca confirms the SELL filled, and at the
+    real fill price. If it does not fill, the position is still held, so the
+    trailing stop must be re-armed rather than silently dropped.
+    """
+
+    def _arm_and_trigger(self, scheduler, ticker="NVDA"):
+        """Arm a trailing stop and return a price that triggers it."""
+        scheduler.executor.register_trailing_stop(ticker, entry_price=100.0, atr=0.0)
+        stop_price = scheduler.executor.get_trailing_stop(ticker)["stop_price"]
+        return stop_price - 1.0
+
+    def _alpaca(self, trigger_price, fill_price=None, positions=None):
+        alpaca = MagicMock()
+        alpaca._trading_client.get_all_positions.return_value = (
+            positions if positions is not None else [_fake_position("NVDA")]
+        )
+        alpaca.get_latest_price.return_value = trigger_price
+        alpaca.submit_market_order.return_value = {"order_id": "order-abc"}
+        alpaca.wait_for_fill.return_value = fill_price
+        return alpaca
+
+    def test_exit_recorded_at_confirmed_fill_price(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        trigger = self._arm_and_trigger(s)
+        alpaca = self._alpaca(trigger, fill_price=91.23)
+
+        _run_position_check(s, alpaca)
+
+        alpaca.submit_market_order.assert_called_once_with("NVDA", 2.0, "sell")
+        # Recorded at the broker's fill price, not the quote that tripped the stop
+        s.store.close_open_trade.assert_called_once_with("NVDA", 91.23, "trailing_stop")
+        assert s.executor.get_trailing_stop("NVDA") is None
+
+    def test_no_exit_recorded_when_sell_does_not_fill(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        trigger = self._arm_and_trigger(s)
+        alpaca = self._alpaca(trigger, fill_price=None)  # accepted but never filled
+
+        _run_position_check(s, alpaca)
+
+        alpaca.submit_market_order.assert_called_once()
+        s.store.close_open_trade.assert_not_called()
+
+    def test_unfilled_sell_rearms_the_trailing_stop(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        trigger = self._arm_and_trigger(s)
+        alpaca = self._alpaca(trigger, fill_price=None)
+
+        _run_position_check(s, alpaca)
+
+        # Position is still held, so it must still be protected and retried
+        assert s.executor.get_trailing_stop("NVDA") is not None
+
+    def test_rejected_sell_records_nothing_and_rearms(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        trigger = self._arm_and_trigger(s)
+        alpaca = self._alpaca(trigger)
+        alpaca.submit_market_order.side_effect = RuntimeError("alpaca rejected the order")
+
+        _run_position_check(s, alpaca)
+
+        s.store.close_open_trade.assert_not_called()
+        assert s.executor.get_trailing_stop("NVDA") is not None
+
+    def test_take_profit_exit_requires_a_confirmed_fill(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        s.executor.register_take_profit("NVDA", 110.0)
+        alpaca = self._alpaca(120.0, fill_price=None)
+
+        _run_position_check(s, alpaca)
+
+        s.store.close_open_trade.assert_not_called()
+        assert s.executor.get_take_profit("NVDA") == 110.0  # re-armed
+
+    def test_hard_stop_exit_recorded_at_confirmed_fill(self, scheduler_with_executor):
+        s = scheduler_with_executor  # no trailing stops armed → hard-stop path only
+        position = _fake_position("NVDA", qty=2.0, entry=100.0, current=50.0, plpc=-0.50)
+        alpaca = self._alpaca(50.0, fill_price=50.25, positions=[position])
+
+        _run_position_check(s, alpaca)
+
+        alpaca.submit_market_order.assert_called_once_with("NVDA", 2.0, "sell")
+        s.store.close_open_trade.assert_called_once_with("NVDA", 50.25, "stop_loss")
+
+    def test_hard_stop_records_nothing_when_sell_does_not_fill(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        position = _fake_position("NVDA", qty=2.0, entry=100.0, current=50.0, plpc=-0.50)
+        alpaca = self._alpaca(50.0, fill_price=None, positions=[position])
+
+        _run_position_check(s, alpaca)
+
+        alpaca.submit_market_order.assert_called_once()
+        s.store.close_open_trade.assert_not_called()

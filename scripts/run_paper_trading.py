@@ -103,6 +103,34 @@ def main() -> None:
         border_style="cyan",
     ))
 
+    # ── Risk policy check ─────────────────────────────────────────────────────
+    # CLAUDE.md documents hard risk limits, but they are read from config.yaml,
+    # so the two can drift. Report any setting looser than the documented policy
+    # at startup instead of discovering it from trade history later.
+    from src.config import check_documented_risk_limits
+
+    _violations = check_documented_risk_limits(cfg)
+    if _violations:
+        logger.critical(
+            f"[{cfg.trading.mode.upper()}] Risk settings exceed the limits documented "
+            f"in CLAUDE.md: " + "; ".join(_violations)
+        )
+        console.print(
+            "[bold red]⚠ Risk settings looser than CLAUDE.md:[/bold red] "
+            + "; ".join(_violations)
+        )
+        if cfg.is_live:
+            try:
+                from src.notifications import notify
+                notify(
+                    "Live risk settings exceed documented limits: " + "; ".join(_violations),
+                    level="critical",
+                )
+            except Exception:
+                pass
+    else:
+        logger.info("Risk settings comply with the limits documented in CLAUDE.md")
+
     # ── Wire up components ────────────────────────────────────────────────────
     store    = ParquetStore(cfg.data.storage_path)
     monitor  = ModelMonitor()
@@ -233,18 +261,10 @@ def _handle_decisions(decisions, executor: OrderExecutor, display_callback) -> N
     # Display signal summary
     display_callback(approved)
 
-    # Submit to Alpaca paper account
-    # Build a lookup so we can register stops after submission
-    decision_map = {d.ticker: d for d in approved}
+    # Submit to Alpaca. OrderExecutor.execute() arms the trailing stop and take-profit
+    # for every submitted BUY (at the real fill price), so the scheduler's 5-min
+    # job_position_check loop always has something to track — no registration here.
     results = executor.execute_all(approved)
-
-    # Register trailing stops + take-profits for every submitted BUY so that
-    # the scheduler's 5-min job_position_check loop has something to track.
-    for r in results:
-        if r.status == "submitted" and r.direction == "BUY":
-            d = decision_map[r.ticker]
-            executor.register_trailing_stop(r.ticker, r.entry_price, d.trailing_stop_atr)
-            executor.register_take_profit(r.ticker, d.take_profit_price)
 
     submitted = [r for r in results if r.status == "submitted"]
     skipped   = [r for r in results if r.status == "skipped"]

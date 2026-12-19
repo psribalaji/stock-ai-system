@@ -266,11 +266,23 @@ class TestConfig:
         assert config is not None
 
     def test_paper_mode_default(self):
-        """Default trading mode should be paper."""
+        """Trading mode should default to paper when config.yaml does not set it.
+
+        This asserts the safe code default. The deployed config.yaml deliberately
+        sets mode: live, so asserting on the loaded config here would only track
+        the current deployment.
+        """
+        from src.config import TradingConfig
+
+        assert TradingConfig().mode == "paper"
+
+    def test_mode_flags_agree_with_configured_mode(self):
+        """is_paper / is_live must agree with whatever mode is configured."""
         config = get_config()
-        assert config.trading.mode == "paper"
-        assert config.is_paper is True
-        assert config.is_live is False
+        assert config.trading.mode in ("paper", "live")
+        assert config.is_paper == (config.trading.mode == "paper")
+        assert config.is_live == (config.trading.mode == "live")
+        assert config.is_paper is not config.is_live
 
     def test_risk_params_reasonable(self):
         """Risk params should be within safe bounds."""
