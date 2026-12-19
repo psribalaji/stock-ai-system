@@ -99,10 +99,15 @@ risk:
 # ── Live Risk Overrides (used when trading.mode = live) ───────────
 # Tighter guardrails for real-money trading (designed for ~$1k starting capital)
 live_risk:
-  max_position_pct:    0.10    # 10% per position (~$10 on $100) — fractional shares
+  max_position_pct:    0.05    # 5% per position — matches the documented policy in CLAUDE.md
+                               # (was 0.10, set by a 2026-10-22 backtest: CAGR 13.2->22.2%, same
+                               # max DD). Tightened 2026-12-19: those gains are backtested only,
+                               # while the live losses to date were taken at 10%, and the exit
+                               # path was only just fixed (#1). Halves the cost of each mistake
+                               # while the new code is unproven. Revisit after ~30 clean trades.
   max_sector_pct:      0.30    # 30% sector cap — fewer positions so slightly more concentration ok
   max_crypto_pct:      0.10    # Same crypto cap
-  max_open_positions:  7       # 7 concurrent (was 5; 2026-10-22 backtest @10%: CAGR 13.2->22.2%, same max DD)
+  max_open_positions:  5       # 5 concurrent — matches CLAUDE.md (was 7, same 2026-10-22 backtest)
   min_confidence:      0.62    # Slightly above paper floor — relaxed until live history builds up
   stop_loss_pct:       0.06    # 6% stop loss — tighter than paper
   trailing_stop_atr_mult: 2.5  # Same as paper (was 3.0)

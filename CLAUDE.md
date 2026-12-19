@@ -132,9 +132,11 @@ from this policy. The limits above are mirrored as constants in `src/config.py`
 (`DOCUMENTED_*`), and `check_documented_risk_limits()` runs at startup to report
 any effective setting that is **looser** than this policy. Config may be stricter
 (a 6% stop is tighter than the 7% ceiling; a 0.62 confidence floor is above 0.60).
-The live overrides currently exceed this policy on position size and open
-positions — see the `live_risk` comments in `config.yaml` for the backtest that
-motivated them, and resolve the conflict before trusting either number.
+
+As of 2026-12-19 the `live_risk` overrides comply: position size and open
+positions were tightened from 10%/7 back to the documented 5%/5, so the startup
+check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
+`live_risk` comments in `config.yaml` before raising them again.
 
 ### Data Rules
 - Historical backtest data: **always** from Polygon.io (adjusted=True)
