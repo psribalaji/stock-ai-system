@@ -242,10 +242,30 @@ Sources, in ranking order (discovery.source_weights; highest first):
   improving analyst recommendation mix. Off by default
   (discovery.earnings_scanner_enabled). One calendar call per scan plus at most
   earnings_max_enrich_calls recommendation calls, to stay in the free tier.
-- strength (1.4) — near a 52-week high on above-average volume and outperforming
-  discovery.price_strength_benchmark over ~3 and ~6 months. Computed from stored
-  OHLCV with no API calls, so it only sees tickers whose history is already
-  stored. Off by default (discovery.price_strength_enabled).
+- strength (1.4) — near a 52-week high, on volume at least
+  price_strength_min_volume_ratio of its own average, outperforming
+  discovery.price_strength_benchmark over ~3 and ~6 months. Off by default
+  (discovery.price_strength_enabled). Two reaches:
+  - narrow (default): stored OHLCV only, no API calls, so it only sees tickers
+    whose history is already stored — it re-surfaces, it does not discover.
+  - wide (discovery.strength_universe_enabled): sweeps the most liquid US common
+    shares, so it can find a climber never tracked before. The list comes from
+    ONE Polygon grouped-daily call (one request covers every US ticker), cached
+    and rebuilt every strength_universe_refresh_days; bars come from Alpaca's
+    multi-symbol endpoint and are cached strength_universe_cache_hours, so the
+    30-minute re-scan costs nothing.
+  The volume floor is 0.8, NOT above-average: a steady climber grinds higher on
+  quiet volume. Replaying Jul-Oct 2026, PANW sat near its 52-week high on 29
+  days at a median volume ratio of 0.81 and beat SPY by 80-154pp, yet a 1.2
+  threshold flagged it on 1 day of 88 and ANET on none. Check any such claim
+  with scripts/check_strength_history.py before changing this.
+- ipo (1.2) — listings 30-180 days old still holding above their first-day open,
+  on volume at least ipo_min_volume_ratio of their own settled average, and
+  beating the benchmark since listing. A new listing has no 52-week high and no
+  6-month history, so the strength source cannot see it at all; this is the same
+  idea measured over the life of the listing. One Finnhub calendar call per scan
+  plus one bulk Alpaca bar fetch. Off by default (discovery.ipo_scanner_enabled).
+  SPACs, units, warrants and anything that never priced are filtered out.
 - news (1.0) — Finnhub mention velocity. movers (0.8) — Alpaca top gainers.
 - reddit (0.5) — ApeWisdom mention spikes. Deliberately the lowest-weighted
   source: a small extra signal, never on its own a reason to buy.
@@ -270,7 +290,9 @@ Shadow run (src/discovery/shadow_log.py, shadow_report.py — both off by defaul
 - discovery.shadow_log_enabled records every screened candidate (ticker,
   primary source, score, date, price at pick) to
   data/discovery/shadow/YYYY-MM.parquet. Recording alone changes no behaviour.
-- discovery.shadow_sources additionally HOLDS BACK the named sources: a
+- discovery.shadow_sources defaults to ["earnings", "strength", "ipo"]: a new,
+  evidence-based source records before it trades, and only leaves that list
+  deliberately. It HOLDS BACK the named sources: a
   candidate only they found is recorded and dropped, never entering the
   watchlist or the universe. A candidate a live source also found is
   unaffected, so shadowing never suppresses live finds.

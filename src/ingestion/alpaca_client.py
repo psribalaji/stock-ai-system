@@ -4,6 +4,7 @@ Used for: real-time price streaming, portfolio state, order execution.
 Paper trading and live trading use the IDENTICAL API — only the base URL differs.
 """
 from __future__ import annotations
+import time
 from datetime import date, datetime, timedelta
 from typing import Optional, AsyncGenerator, Callable
 import pandas as pd
@@ -142,6 +143,81 @@ class AlpacaClient:
             for bar in bars.data[ticker]
         ]
         return pd.DataFrame(records)
+
+    def get_daily_bars_multi(
+        self,
+        tickers: list[str],
+        days: int = 400,
+        chunk_size: int = 100,
+        pause_s: float = 0.2,
+    ) -> dict[str, pd.DataFrame]:
+        """
+        Fetch daily bars for many tickers using Alpaca's multi-symbol endpoint.
+
+        One request covers up to chunk_size symbols, which is what makes a
+        several-hundred-ticker scan affordable: fetching them one at a time
+        would be hundreds of requests.
+
+        Args:
+            tickers:    Symbols to fetch.
+            days:       Calendar days of history to request.
+            chunk_size: Symbols per request.
+            pause_s:    Pause between chunks, to stay well inside the rate limit.
+
+        Returns:
+            Dict of ticker → DataFrame (oldest row first, columns as
+            get_recent_bars). Tickers with no data are omitted rather than
+            returned empty, so callers can tell "no data" from "no bars".
+        """
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+
+        symbols = [t.upper() for t in dict.fromkeys(tickers) if t]
+        if not symbols:
+            return {}
+
+        start = datetime.now() - timedelta(days=days)
+        out: dict[str, pd.DataFrame] = {}
+
+        for i in range(0, len(symbols), max(1, chunk_size)):
+            chunk = symbols[i:i + max(1, chunk_size)]
+            try:
+                request = StockBarsRequest(
+                    symbol_or_symbols=chunk,
+                    timeframe=TimeFrame.Day,
+                    start=start,
+                    feed=self.config.data.alpaca_feed,
+                )
+                bars = self._data_client.get_stock_bars(request)
+            except Exception as e:
+                logger.warning(f"[Alpaca] Multi-bar fetch failed for a chunk of "
+                               f"{len(chunk)}: {e}")
+                continue
+
+            data = getattr(bars, "data", None) or {}
+            for symbol, rows in data.items():
+                if not rows:
+                    continue
+                out[symbol] = pd.DataFrame([
+                    {
+                        "timestamp": bar.timestamp,
+                        "open":      bar.open,
+                        "high":      bar.high,
+                        "low":       bar.low,
+                        "close":     bar.close,
+                        "volume":    bar.volume,
+                        "vwap":      bar.vwap,
+                        "ticker":    symbol,
+                        "source":    "alpaca",
+                    }
+                    for bar in rows
+                ])
+
+            if i + chunk_size < len(symbols) and pause_s > 0:
+                time.sleep(pause_s)
+
+        logger.info(f"[Alpaca] Fetched bars for {len(out)}/{len(symbols)} tickers")
+        return out
 
     def get_latest_price(self, ticker: str) -> Optional[float]:
         """Get the latest trade price for a ticker."""
