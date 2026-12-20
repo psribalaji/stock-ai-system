@@ -163,6 +163,17 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   replaces every row the other writer added. When the S3 copy cannot be read the
   upload is skipped rather than risked, and the row waits locally for the next
   write.
+- The dashboard is READ-ONLY unless `STOCKAI_DASHBOARD_ALLOW_ACTIONS=1` is set
+  (env var or Streamlit secret) — the opposite default to `STOCKAI_NOTIFY`,
+  because the Streamlit Cloud copy is reachable by anyone with the link. Every
+  control that places orders, edits `config.yaml` or changes the trading
+  universe calls `dashboard.permissions.actions_allowed()` first: the kill
+  switch, Go Live, both Config Editor saves, Discovery's Approve/Ignore/Remove
+  and Run Scan Now. Read-only pages (Backtest included) need no check. A new
+  action-shaped control goes behind the same gate.
+- Dashboard pages that show risk limits read `cfg.effective_risk`, never
+  `cfg.risk` — in live mode the bot trades on `live_risk`, and a page showing
+  the paper stop tells you a stop sits where it does not.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 
