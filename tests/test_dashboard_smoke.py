@@ -103,10 +103,26 @@ class _FakeAlpaca:
         )
 
     def get_account(self):
-        return _fake_account()
+        # The real client returns a plain dict, not the broker's object: the
+        # dashboard caches this, and a mock cannot be pickled.
+        account = _fake_account()
+        return {
+            "portfolio_value": float(account.portfolio_value),
+            "cash": float(account.cash),
+            "buying_power": float(account.buying_power),
+            "equity": float(account.equity),
+            "last_equity": float(account.last_equity),
+            "daytrade_count": 0,
+            "trading_blocked": False,
+        }
 
     def get_positions(self):
         # The real client returns a DataFrame, empty when flat.
+        return pd.DataFrame()
+
+    def get_funding_history(self, *_args, **_kwargs):
+        # An account whose funding history cannot be read is a state the money
+        # section has to render.
         return pd.DataFrame()
 
     def get_recent_bars(self, *_args, **_kwargs):

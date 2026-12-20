@@ -294,15 +294,28 @@ def _sidebar() -> str:
     else:
         st.sidebar.caption(_fresh["text"], help=_fresh["help"])
 
-    # Account snapshot
+    # Account snapshot. "Portfolio / +$0 / Cash" said nothing useful: the day's
+    # change is zero whenever the market is shut, and neither figure says how
+    # much of the total is money that was paid in. The full breakdown is on
+    # Today; this is the short version, with labels that mean something.
     try:
         from src.ingestion.alpaca_client import AlpacaClient
         _acct      = AlpacaClient()._trading_client.get_account()
         _total     = float(_acct.portfolio_value)
         _last_eq   = float(_acct.last_equity) if _acct.last_equity else _total
         _day_pnl   = _total - _last_eq
-        st.sidebar.metric("Portfolio", f"${_total:,.0f}", delta=f"${_day_pnl:+,.0f}")
-        st.sidebar.metric("Cash",      f"${float(_acct.cash):,.0f}")
+        st.sidebar.metric(
+            "Account value", f"${_total:,.2f}",
+            delta=f"${_day_pnl:+,.2f} today" if _is_market_open() else None,
+            help="Cash plus the market value of everything held. "
+                 "Today shows what you paid in and what it has made.",
+        )
+        st.sidebar.metric(
+            "Cash to invest", f"${float(_acct.cash):,.2f}",
+            help="Settled cash the system can still put to work.",
+        )
+        if not _is_market_open():
+            st.sidebar.caption("Market closed — today's change updates at the open.")
     except Exception:
         st.sidebar.caption(f"Mode: **{cfg.trading.mode.upper()}**")
 
