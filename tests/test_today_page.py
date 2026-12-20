@@ -358,15 +358,17 @@ class TestBotDataLabel:
 
 class TestPageIsWiredIn:
 
-    def test_today_is_the_default_page(self):
-        assert '"page"] = "Today"' in (_DASHBOARD / "app.py").read_text()
+    def test_today_is_the_home_page_and_comes_first(self):
+        from dashboard.page_map import HOME, PAGES
 
-    def test_today_is_in_the_sidebar_and_the_dispatch(self):
-        src = (_DASHBOARD / "app.py").read_text()
+        assert HOME == "Today"
+        assert list(PAGES)[0] == "Today"
 
-        assert '_nav("🏠  Today",          "Today")' in src
-        assert 'page == "Today"' in src
-        assert "render_today_page" in src
+    def test_the_overview_is_the_section_today_opens_on(self):
+        from dashboard.page_map import target_for
+
+        assert target_for("Today") == "dashboard.views.today:render_today_page"
+        assert target_for("Today", "Overview") == target_for("Today")
 
     def test_the_ci_page_load_check_covers_today(self):
         """

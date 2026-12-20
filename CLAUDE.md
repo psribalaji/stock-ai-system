@@ -190,6 +190,14 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
 - Dashboard pages that show risk limits read `cfg.effective_risk`, never
   `cfg.risk` — in live mode the bot trades on `live_risk`, and a page showing
   the paper stop tells you a stop sits where it does not.
+- The dashboard's menu lives in `dashboard/page_map.py` and nowhere else: six
+  pages, each with sections, read by the sidebar, by `main()`'s dispatch and by
+  the tests. A new view is added there — not with another `if page ==` branch —
+  and then CI renders it automatically. `LEGACY_PAGES` maps each pre-merge menu
+  name to the section that now holds it, so a bookmark or an open browser tab
+  still lands somewhere. Sections are a picker, not `st.tabs`: tabs build every
+  tab's contents on each run, which here would mean one page load fetching
+  positions, audit history, drift reports and sentiment at once.
 - `dashboard/views/today.py` is the dashboard's home screen and the default
   page. It only reads, and it stays cheap: the shadow-run line counts recorded
   picks and never scores them, because scoring fetches price history and this is
@@ -217,8 +225,9 @@ install `requirements.txt` on Python 3.12, then two steps.
 1. `pytest tests/ -m "not smoke"` — the unit suite.
 2. `pytest tests/ -m smoke` — `tests/test_dashboard_smoke.py`, in its own
    process, so `dashboard/app.py` is imported cold the way Streamlit Cloud
-   imports it. It renders the sidebar and every page the sidebar can reach
-   (discovered from the `_nav()` calls, so a new page is covered automatically)
+   imports it. It renders the sidebar, every `(page, section)` pair in
+   `dashboard/page_map.py` and every old menu name it redirects (so a section
+   added to the map is covered without anyone remembering to add a test)
    through `streamlit.testing.v1.AppTest`, with S3, Alpaca, Finnhub, Anthropic
    and the notification senders stubbed, and fails on any uncaught exception or
    any attempt to open a socket.

@@ -268,6 +268,20 @@ def _fmt_price(value: Optional[float]) -> str:
     return "—" if value is None else f"${value:,.2f}"
 
 
+def _go(page: str, section: str) -> None:
+    """
+    Move the reader to another page and section.
+
+    Navigation only: it changes which view is on screen and nothing else, so the
+    read-only gate does not apply.
+    """
+    from dashboard.page_map import section_key
+
+    st.session_state["page"] = page
+    st.session_state[section_key(page)] = section
+    st.rerun()
+
+
 def bot_data_label(state: dict) -> str:
     """Short value for the "Bot data" metric, from a freshness() result."""
     text = str(state.get("text", "") or "")
@@ -347,8 +361,7 @@ def render_today_page() -> None:
         # Navigation only: this moves the sidebar selection, it places no order
         # and changes no stored state, so the read-only gate does not apply.
         if st.button("Open the approval queue →", key="today_open_discovery"):
-            st.session_state["page"] = "Discovery"
-            st.rerun()
+            _go("Discovery", "Candidates")
     with right:
         if waiting["top"]:
             st.write("**Strongest candidates**")
@@ -373,11 +386,11 @@ def render_today_page() -> None:
                 st.warning(line)
             else:
                 st.write(line)
-        st.caption("The full history is on the Activity Feed page.")
+        st.caption("The full history is in Today › Activity.")
 
     # ── Shadow run ────────────────────────────────────────────────
     headline = shadow_headline(_load_shadow_picks())
     if headline:
         st.divider()
         st.subheader("Shadow Run")
-        st.caption(f"{headline}. Scored by source on the Discovery page.")
+        st.caption(f"{headline}. Scored by source in Discovery › Candidates.")

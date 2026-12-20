@@ -1,12 +1,15 @@
 """
 dashboard/app.py — Streamlit dashboard for StockAI.
 
-Pages:
-  1. Signals Today   — today's approved trade decisions
-  2. Portfolio       — open positions and P&L summary
-  3. Monitor         — strategy health and drift alerts
-  4. Audit Log       — historical trade records
-  5. Live Trading    — pre-flight checklist, go-live gate, kill switch
+Six pages, each holding related sections (see dashboard/page_map.py, which the
+sidebar, the dispatch below and the tests all read):
+
+  1. Today       — the home screen, plus the activity feed
+  2. Positions   — portfolio, stops and targets, P&L, risk limits
+  3. Signals     — today's decisions, sentiment, the ML ensemble
+  4. Discovery   — discovered candidates and watchlist alerts
+  5. Performance — report card, strategies, drift monitor, backtest, audit log
+  6. Settings    — config editor, the go-live gate and kill switch, how it works
 
 Run with:
     streamlit run dashboard/app.py
@@ -49,6 +52,15 @@ from dashboard.data_access import (
     last_bot_write,
     load_stop_state,
     storage_module_mismatch,
+)
+from dashboard.page_map import (
+    HOME,
+    PAGE_ICONS,
+    PAGES,
+    resolve_legacy,
+    section_key,
+    sections,
+    target_for,
 )
 from dashboard.permissions import actions_allowed, mode_label, render_readonly_banner
 from src.config import get_config, reload_config
@@ -165,13 +177,88 @@ _SECTOR_MAP: dict[str, str] = {
 }
 
 
+# ── Navigation ────────────────────────────────────────────────────────────────
+
+
+def _normalise_page() -> None:
+    """
+    Make sure session_state names a page that exists.
+
+    The menu used to have 19 entries; a browser tab left open across the change,
+    or a link written against the old names, still carries one of them. Rather
+    than render nothing, send it to the page that now holds it.
+    """
+    page = st.session_state.get("page")
+    if page in PAGES:
+        return
+
+    moved = resolve_legacy(page) if page else None
+    if moved:
+        st.session_state["page"] = moved[0]
+        st.session_state[section_key(moved[0])] = moved[1]
+    else:
+        st.session_state["page"] = HOME
+
+
+def _section_picker(page: str) -> Optional[str]:
+    """
+    Let the reader choose a section of the current page.
+
+    Only the chosen section is rendered. Streamlit tabs build every tab's
+    contents on each run, which here would mean every page load fetching
+    positions, audit history, drift reports and sentiment at once — so this is a
+    picker, not tabs.
+
+    Args:
+        page: The current page name.
+
+    Returns:
+        The chosen section label, or None for a page with a single section.
+    """
+    labels = sections(page)
+    if len(labels) <= 1:
+        return labels[0] if labels else None
+
+    key = section_key(page)
+    if st.session_state.get(key) not in labels:
+        st.session_state[key] = labels[0]
+
+    if hasattr(st, "segmented_control"):
+        chosen = st.segmented_control(
+            "Section", labels, key=key, label_visibility="collapsed",
+        )
+    else:  # pragma: no cover — older Streamlit
+        chosen = st.radio(
+            "Section", labels, key=key, horizontal=True, label_visibility="collapsed",
+        )
+    # A segmented control can be deselected, which reads as None. The page still
+    # has to show something, so fall back to where it opens.
+    return chosen or labels[0]
+
+
+def _render_section(target: str) -> None:
+    """
+    Render one section, importing its module only when it is shown.
+
+    Args:
+        target: "function_name" for a page function in this module, or
+                "module.path:function_name" for a view module.
+    """
+    module_path, _, func_name = target.rpartition(":")
+    if module_path:
+        import importlib
+        render = getattr(importlib.import_module(module_path), func_name)
+    else:
+        render = globals()[func_name]
+    render()
+
+
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
 def _sidebar() -> str:
     cfg = reload_config()
 
-    if "page" not in st.session_state:
-        st.session_state["page"] = "Today"
+    _normalise_page()
 
     st.sidebar.title("StockAI")
 
@@ -232,30 +319,14 @@ def _sidebar() -> str:
             st.session_state["page"] = page
             st.rerun()
 
-    st.sidebar.caption("TRADING")
-    _nav("🏠  Today",          "Today")
-    _nav("🎯  Signals Today",  "Signals Today")
-    _nav("💼  Portfolio",      "Portfolio")
-    _nav("🔔  Activity Feed",  "Activity Feed")
-
-    st.sidebar.caption("ANALYSIS")
-    _nav("📡  Monitor",               "Monitor")
-    _nav("🔍  Discovery",             "Discovery")
-    _nav("⚖️   Risk",                 "Risk")
-    _nav("📈  Strategy Performance",  "Strategy Performance")
-    _nav("💬  Sentiment",             "Sentiment")
-    _nav("👀  Watchlist Alerts",      "Watchlist Alerts")
-
-    st.sidebar.caption("TOOLS")
-    _nav("💰  P&L Tracker",    "P&L Tracker")
-    _nav("📋  Report Card",    "Report Card")
-    _nav("🧪  Backtest",       "Backtest")
-    _nav("🛑  Stops & TPs",    "Stops & TPs")
-    _nav("📜  Audit Log",      "Audit Log")
-    _nav("🤖  ML Ensemble",    "ML Ensemble")
-    _nav("⚙️   Config Editor", "Config Editor")
-    _nav("🚀  Live Trading",   "Live Trading")
-    _nav("❓  How It Works",   "How It Works")
+    # Six entries, read from dashboard/page_map.py. What used to be 19 menu
+    # items is now sections inside these pages — nothing was dropped.
+    for _page in PAGES:
+        _nav(f"{PAGE_ICONS.get(_page, '•')}  {_page}", _page)
+        # The sections of the page you are on, as a reminder of what is in it.
+        # Only the current one, so the sidebar stays six lines long.
+        if st.session_state["page"] == _page and len(sections(_page)) > 1:
+            st.sidebar.caption(" · ".join(sections(_page)))
 
     st.sidebar.divider()
     if st.sidebar.button("🔄 Refresh", use_container_width=True):
@@ -1136,59 +1207,18 @@ def _render_config_snapshot(cfg) -> None:
 
 def main() -> None:
     page = _sidebar()
+    section = _section_picker(page)
 
-    if page == "Today":
-        from dashboard.views.today import render_today_page
-        render_today_page()
-    elif page == "How It Works":
-        from dashboard.views.onboarding import render_onboarding_page
-        render_onboarding_page()
-    elif page == "Signals Today":
-        page_signals()
-    elif page == "Activity Feed":
-        from dashboard.views.activity_feed import render_activity_feed_page
-        render_activity_feed_page()
-    elif page == "Discovery":
-        from dashboard.views.discovery import render_discovery_page
-        render_discovery_page()
-    elif page == "Portfolio":
-        page_portfolio()
-    elif page == "P&L Tracker":
-        from dashboard.views.pnl_tracker import render_pnl_tracker_page
-        render_pnl_tracker_page()
-    elif page == "Report Card":
-        from dashboard.views.report_card import render_report_card_page
-        render_report_card_page()
-    elif page == "Monitor":
-        page_monitor()
-    elif page == "Risk":
-        from dashboard.views.risk import render_risk_page
-        render_risk_page()
-    elif page == "Strategy Performance":
-        from dashboard.views.strategy_performance import render_strategy_performance_page
-        render_strategy_performance_page()
-    elif page == "Stops & TPs":
-        from dashboard.views.stops_tp import render_stops_tp_page
-        render_stops_tp_page()
-    elif page == "Sentiment":
-        from dashboard.views.sentiment import render_sentiment_page
-        render_sentiment_page()
-    elif page == "Backtest":
-        from dashboard.views.backtest import render_backtest_page
-        render_backtest_page()
-    elif page == "Watchlist Alerts":
-        from dashboard.views.watchlist_alerts import render_watchlist_alerts_page
-        render_watchlist_alerts_page()
-    elif page == "ML Ensemble":
-        from dashboard.views.ml_ensemble_status import render_ml_ensemble_page
-        render_ml_ensemble_page()
-    elif page == "Config Editor":
-        from dashboard.views.config_editor import render_config_editor_page
-        render_config_editor_page()
-    elif page == "Audit Log":
-        page_audit()
-    elif page == "Live Trading":
-        page_live_trading()
+    target = target_for(page, section)
+    if target is None:
+        # A page or section that no longer exists: say so rather than render a
+        # blank screen, and leave the sidebar to get them out of it.
+        st.warning(f"“{section or page}” is no longer a page. Pick one on the left.")
+        return
+
+    if section and len(sections(page)) > 1:
+        st.caption(f"{page} › {section}")
+    _render_section(target)
 
 
 if __name__ == "__main__":

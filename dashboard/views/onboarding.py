@@ -128,15 +128,16 @@ def render_onboarding_page() -> None:
     # ── What to Check
     st.subheader("What to Check and When")
     st.markdown("""
-    | When | What to check | Page |
+    | When | What to check | Where |
     |---|---|---|
-    | **Every morning** | Daily digest — what happened overnight? | Signals Today |
-    | **During market hours** | Active trailing stops and take-profits | Stops & TPs |
-    | **End of day** | Portfolio P&L, any circuit breakers triggered? | Portfolio, Risk |
-    | **Weekly** | Strategy performance — which ones are working? | Strategy Performance |
-    | **Weekly** | Discovery — any new trending stocks to approve? | Discovery |
-    | **Monthly** | Audit log — review trade history and patterns | Audit Log |
-    | **Quarterly** | ML ensemble — enough data to train yet? | ML Ensemble |
+    | **Every morning** | What happened overnight, and is anything waiting for you? | Today › Overview |
+    | **Every morning** | Today's decisions and why they were approved | Signals › Today's Signals |
+    | **During market hours** | Active trailing stops and take-profits | Positions › Stops & Targets |
+    | **End of day** | Portfolio P&L, any circuit breakers triggered? | Positions › Portfolio, Positions › Risk |
+    | **Weekly** | Strategy performance — which ones are working? | Performance › Strategies |
+    | **Weekly** | Discovery — any new trending stocks to approve? | Discovery › Candidates |
+    | **Monthly** | Audit log — review trade history and patterns | Performance › Audit Log |
+    | **Quarterly** | ML ensemble — enough data to train yet? | Signals › ML Ensemble |
     """)
 
     # ── Safety
