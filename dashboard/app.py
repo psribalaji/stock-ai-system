@@ -51,6 +51,8 @@ from dashboard.data_access import (
     freshness,
     last_bot_write,
     load_stop_state,
+    record_source_versions,
+    refresh_stale_source,
     storage_module_mismatch,
 )
 from dashboard.page_map import (
@@ -77,9 +79,20 @@ try:
     enable_fresh_reads()
 except Exception as _exc:  # pragma: no cover — defensive
     _STARTUP_WARNING = f"Reader mode is off: {_exc}"
+
+# Before anything is imported from src: drop whatever a release has superseded,
+# so the imports below bind this rerun to the code on disk rather than to a copy
+# the container has been holding since the last reboot. See data_access.
+_RELOAD_NOTE = refresh_stale_source()
+
 from src.live.live_trader import LiveTrader
 from src.ingestion.storage import ParquetStore
 from src.monitoring.model_monitor import ModelMonitor, DriftReport
+
+# Stamp what those imports just loaded, at the moment they loaded it. Recording
+# only on the next rerun would stamp a file that had already been replaced, and
+# the staleness would never be seen.
+record_source_versions()
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -284,6 +297,11 @@ def _sidebar() -> str:
     for _problem in (_STARTUP_WARNING, storage_module_mismatch()):
         if _problem:
             st.sidebar.warning(f"⚠️ {_problem}")
+
+    # Said quietly: a reload that worked needs no attention, but seeing it
+    # happen is how anyone knows a release landed without a reboot.
+    if _RELOAD_NOTE:
+        st.sidebar.caption(_RELOAD_NOTE)
 
     # When did the bot last write anything? The dashboard reads S3, so an old
     # timestamp here means the bot is quiet, not that the page is broken.
