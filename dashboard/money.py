@@ -97,65 +97,17 @@ def net_deposits(funding: Optional[pd.DataFrame]) -> dict:
     }
 
 
-def paid_in_estimate(history: Optional[pd.DataFrame]) -> Optional[float]:
-    """
-    A stand-in for "money paid in", from the broker's own equity history.
-
-    The first day the account held anything is the day it was funded, so that
-    day's value is what was put in — near enough to show, as long as it is
-    labelled an estimate. It misses later deposits, which is why it is only
-    used when the funding history itself cannot be read.
-
-    Args:
-        history: An ALL-TIME AlpacaClient.get_portfolio_history() result.
-
-    Returns:
-        The earliest recorded equity, or None when there is no history.
-    """
-    if history is None or not isinstance(history, pd.DataFrame) or history.empty:
-        return None
-    if "equity" not in history.columns:
-        return None
-
-    values = pd.to_numeric(history["equity"], errors="coerce").dropna()
-    values = values[values > 0]
-    if values.empty:
-        return None
-    if "date" in history.columns:
-        ordered = history.loc[values.index].copy()
-        ordered["date"] = pd.to_datetime(ordered["date"], errors="coerce")
-        ordered = ordered.sort_values("date")
-        return float(ordered.iloc[0]["equity"])
-    return float(values.iloc[0])
-
-
-def paid_in_from_holdings(
-    account: Optional[dict], positions: Optional[pd.DataFrame],
-) -> Optional[float]:
-    """
-    The last-resort stand-in for "money paid in": cash plus what the holdings cost.
-
-    This needs no history at all — only the account and the open positions,
-    which are already on the page. It is the weakest of the three, because it
-    treats every closed trade as break-even: it is really "paid in plus
-    everything banked so far", so the result derived from it is only what the
-    open positions are up or down. The page says exactly that wherever it is
-    used, and it is used only when neither the funding history nor the equity
-    history can be read — a dash next to a live account value tells the reader
-    less than an openly rough figure does.
-
-    Args:
-        account:   AlpacaClient.get_account() result.
-        positions: AlpacaClient.get_positions() result.
-
-    Returns:
-        Cash + cost basis, or None when the account cannot be read.
-    """
-    cash = _num((account or {}).get("cash"))
-    if cash is None:
-        return None
-    return cash + position_totals(positions)["cost"]
-
+# There is no stand-in for "paid in".
+#
+# Two used to live here: the first value the account was ever recorded at, and
+# cash plus cost basis. Both produced a number that looked like an answer and
+# was not one — the first missed later deposits, the second counted closed
+# trades as break-even — and every figure derived from "paid in" inherited the
+# error. A caveat in a caption does not undo that: the figure is what gets read,
+# and a wrong figure sends you off to reconcile against the broker.
+#
+# So when the deposit records cannot be read, net_deposits() returns None, the
+# page shows no figure and says what failed and why, and the cause gets fixed.
 
 def position_totals(positions: Optional[pd.DataFrame]) -> dict:
     """
@@ -208,8 +160,6 @@ def summarise(
     market_open: bool = False,
     benchmark_pct: Optional[float] = None,
     benchmark_name: str = "SPY",
-    invested_estimate: Optional[float] = None,
-    invested_last_resort: Optional[float] = None,
 ) -> dict:
     """
     Everything the money section shows, as numbers.
@@ -221,25 +171,19 @@ def summarise(
         market_open:    Whether the market is open right now.
         benchmark_pct:  Benchmark return over the same period, if known.
         benchmark_name: What to call it on the page.
-        invested_estimate: Stand-in for "paid in" — see paid_in_estimate() —
-                        used only when the funding history cannot be read, and
-                        marked as an estimate so the page can say so.
-        invested_last_resort: Weaker stand-in still — see
-                        paid_in_from_holdings() — used only when the equity
-                        history cannot be read either.
 
     Returns:
         Dict of figures. A figure that cannot be worked out is None rather than
-        0.0, so the page can say "not available" instead of claiming a result of
-        nothing. Keys: value, cash, invested, invested_basis, cost_basis,
+        0.0 and rather than a stand-in, so the page can say what failed instead
+        of claiming a result. Keys: value, cash, invested, cost_basis,
         positions_value, positions_count, pnl, pnl_pct, unrealized,
         unrealized_pct, realized, today, today_pct, today_label, today_is_live,
-        benchmark_pct, benchmark_name, vs_benchmark_pct, funded_since, checks.
+        benchmark_pct, benchmark_name, vs_benchmark_pct, funded_since,
+        funding_status, funding_reason, checks.
 
-        invested_basis names where "paid in" came from: "funding" (the broker's
-        own deposit records), "history" (first recorded equity), "holdings"
-        (cash plus cost basis) or "none". Everything derived from "paid in"
-        is only as good as its basis, so the page reads this and says so.
+        "invested" is the broker's own deposit records or nothing at all. When
+        it is None so are pnl and pnl_pct — they are derived from it, and an
+        estimated input makes an estimated result that reads like a fact.
     """
     account = account or {}
     value = _num(account.get("equity"), _num(account.get("portfolio_value")))
@@ -250,21 +194,10 @@ def summarise(
     deposits = net_deposits(funding)
     invested = deposits["net"]
 
-    # The funding history is the one figure that comes from a separate call, and
-    # it is the one the reader cares about most. When it cannot be had, fall
-    # back to the broker's equity history, and failing that to the holdings
-    # themselves, rather than showing a dash where the answer should be. Each
-    # step down is weaker than the last, so invested_basis records which one
-    # answered and the page says so in words.
-    invested_basis = "funding" if invested is not None else "none"
-    if invested is None and invested_estimate is not None:
-        invested = float(invested_estimate)
-        invested_basis = "history"
-    elif invested is None and invested_last_resort is not None:
-        invested = float(invested_last_resort)
-        invested_basis = "holdings"
-    invested_is_estimate = invested_basis in ("history", "holdings")
-
+    # "Paid in" comes from the broker's deposit records or not at all. When the
+    # records cannot be read, invested stays None and so does everything derived
+    # from it — the page reports the failure and the cause gets fixed. Nothing
+    # here invents a number to fill the gap.
     pnl = None if (value is None or invested is None) else value - invested
     unrealized = totals["unrealized"] if totals["count"] else 0.0
     realized = None if pnl is None else pnl - unrealized
@@ -289,8 +222,6 @@ def summarise(
 
         # What was put in, and what came of it
         "invested": invested,
-        "invested_is_estimate": invested_is_estimate,
-        "invested_basis": invested_basis,
         "funding_status": deposits["status"],
         "funding_reason": deposits["reason"],
         "funded_since": deposits["since"],

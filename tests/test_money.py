@@ -356,46 +356,22 @@ class TestMoneyLines:
 
         assert "banked" in lines and "open positions" in lines
 
-    def test_it_explains_a_refused_funding_history(self):
-        """The reason travels with the result, so the page can name it."""
-        from dashboard.views.today import money_lines
+    def test_a_read_that_failed_is_reported_as_an_error_not_a_caption(self):
+        """
+        The captions describe figures that exist. A missing figure is
+        money_problem()'s business, and the page shows it with the weight of an
+        error — see TestTheFailureIsReportedNotPapredOver.
+        """
+        from dashboard.views.today import money_lines, money_problem
 
         refused = pd.DataFrame()
         refused.attrs["status"] = "error"
         refused.attrs["reason"] = "403 forbidden"
+        summary = self._summary(funding=refused)
 
-        lines = " ".join(money_lines(self._summary(funding=refused)))
-
-        assert "refused" in lines and "403 forbidden" in lines
-        assert "Everything else is live" in lines
-
-    def test_an_account_with_no_recorded_deposits_is_worded_differently(self):
-        """
-        A paper account is funded without a deposit record. Saying "could not
-        read" there blames a failure that did not happen.
-        """
-        from dashboard.views.today import money_lines
-
-        none_recorded = pd.DataFrame()
-        none_recorded.attrs["status"] = "empty"
-
-        lines = " ".join(money_lines(self._summary(funding=none_recorded)))
-
-        assert "records no deposits" in lines
-        assert "refused" not in lines
-
-    def test_an_estimated_paid_in_says_so_and_why(self):
-        from dashboard.views.today import money_lines
-
-        refused = pd.DataFrame()
-        refused.attrs["status"] = "error"
-
-        lines = " ".join(money_lines(
-            self._summary(funding=refused, invested_estimate=900.0)
-        ))
-
-        assert "estimated" in lines
-        assert "approximate" in lines
+        assert money_problem(summary) is not None
+        assert not any("403 forbidden" in line for line in money_lines(summary))
+        assert not any("Paid in since" in line for line in money_lines(summary))
 
     def test_it_says_the_market_is_closed_rather_than_showing_a_flat_day(self):
         from dashboard.views.today import money_lines
@@ -1177,72 +1153,73 @@ class TestFundingStatus:
         assert net_deposits(None)["status"] == "unknown"
 
 
-class TestPaidInEstimate:
+class TestNothingStandsInForPaidIn:
+    """
+    There used to be two stand-ins here: the first value the account was ever
+    recorded at, and cash plus cost basis. Both are gone. A figure that looks
+    like the answer and is not one is worse than no figure, because everything
+    derived from "paid in" inherits the error and nobody goes looking for a
+    cause. When the deposit records cannot be read, the page says so.
+    """
 
-    def test_the_first_funded_day_is_the_estimate(self):
-        from dashboard.money import paid_in_estimate
-
-        assert paid_in_estimate(_history(
-            ("2026-06-10", 500.0), ("2026-06-11", 503.0),
-        )) == pytest.approx(500.0)
-
-    def test_days_before_funding_are_skipped(self):
-        """The broker records the account's empty days as zero."""
-        from dashboard.money import paid_in_estimate
-
-        assert paid_in_estimate(_history(
-            ("2026-03-10", 0.0), ("2026-06-10", 500.0),
-        )) == pytest.approx(500.0)
-
-    def test_rows_out_of_order_still_give_the_earliest(self):
-        from dashboard.money import paid_in_estimate
-
-        frame = _history(("2026-12-14", 450.0), ("2026-06-10", 500.0))
-
-        assert paid_in_estimate(frame) == pytest.approx(500.0)
-
-    def test_no_history_is_no_estimate(self):
-        from dashboard.money import paid_in_estimate
-
-        assert paid_in_estimate(None) is None
-        assert paid_in_estimate(pd.DataFrame()) is None
-        assert paid_in_estimate(_history(("2026-03-10", 0.0))) is None
-
-    def test_the_estimate_fills_in_paid_in_and_the_result(self):
+    def test_an_unreadable_funding_history_leaves_paid_in_empty(self):
         from dashboard.money import summarise
 
         refused = pd.DataFrame()
         refused.attrs["status"] = "error"
+        refused.attrs["reason"] = "403 forbidden"
 
         summary = summarise(
-            _account(equity=1000.0, cash=1000.0), _positions(),
-            funding=refused, invested_estimate=800.0,
+            _account(equity=1000.0, cash=1000.0),
+            _positions({"market_value": 600.0, "unrealized_pl": 100.0,
+                        "qty": 10.0, "avg_entry_price": 50.0}),
+            funding=refused,
         )
 
-        assert summary["invested"] == pytest.approx(800.0)
-        assert summary["invested_is_estimate"] is True
-        assert summary["pnl"] == pytest.approx(200.0)
-        assert summary["pnl_pct"] == pytest.approx(25.0)
+        assert summary["invested"] is None
+        assert summary["pnl"] is None, "a result needs a real figure to come from"
+        assert summary["pnl_pct"] is None
+        # The live figures beside it are untouched.
+        assert summary["value"] == pytest.approx(1000.0)
+        assert summary["unrealized"] == pytest.approx(100.0)
 
-    def test_a_real_funding_history_is_never_overridden(self):
+    def test_an_account_with_no_deposit_records_invents_nothing_either(self):
+        from dashboard.money import summarise
+
+        none_recorded = pd.DataFrame()
+        none_recorded.attrs["status"] = "empty"
+
+        summary = summarise(_account(), _positions(), funding=none_recorded)
+
+        assert summary["invested"] is None
+        assert summary["pnl"] is None
+
+    def test_summarise_takes_no_stand_in_arguments(self):
+        """A caller cannot reintroduce one by passing it in."""
+        import inspect
+
+        from dashboard.money import summarise
+
+        names = set(inspect.signature(summarise).parameters)
+
+        assert not {"invested_estimate", "invested_last_resort"} & names
+
+    def test_the_old_stand_in_helpers_are_gone(self):
+        import dashboard.money as money
+
+        assert not hasattr(money, "paid_in_estimate")
+        assert not hasattr(money, "paid_in_from_holdings")
+
+    def test_real_deposit_records_still_answer(self):
         from dashboard.money import summarise
 
         summary = summarise(
             _account(equity=1000.0, cash=1000.0), _positions(),
             funding=_funding({"net_amount": 900.0}),
-            invested_estimate=10.0,
         )
 
         assert summary["invested"] == pytest.approx(900.0)
-        assert summary["invested_is_estimate"] is False
-
-    def test_without_an_estimate_nothing_is_invented(self):
-        from dashboard.money import summarise
-
-        summary = summarise(_account(), _positions(), funding=None)
-
-        assert summary["invested"] is None
-        assert summary["invested_is_estimate"] is False
+        assert summary["pnl"] == pytest.approx(100.0)
 
 
 # ── 11. When BOTH broker reads come back empty ────────────────────
@@ -1453,79 +1430,66 @@ class TestStaleBrokerModule:
         assert broker_module_mismatch() is None
 
 
-class TestNoDashBesideALiveAccountValue:
+class TestTheFailureIsReportedNotPapredOver:
+    """
+    The replacement for the stand-ins: when "paid in" cannot be read the page
+    states it plainly, with the broker's own words where there were any, so the
+    cause can be fixed instead of hidden behind a number.
+    """
 
-    def test_holdings_stand_in_when_neither_history_can_be_read(self):
-        from dashboard.money import paid_in_from_holdings, summarise
-
-        account = _account(equity=1000.0, cash=400.0)
-        positions = _positions({"market_value": 600.0, "unrealized_pl": 100.0,
-                                "qty": 10.0, "avg_entry_price": 50.0})
-
-        last_resort = paid_in_from_holdings(account, positions)
-        assert last_resort == pytest.approx(900.0)  # 400 cash + 500 cost
-
-        summary = summarise(
-            account, positions, funding=pd.DataFrame(),
-            invested_last_resort=last_resort,
-        )
-
-        assert summary["invested"] == pytest.approx(900.0)
-        assert summary["invested_basis"] == "holdings"
-        assert summary["invested_is_estimate"] is True
-        # It counts closed trades as break-even, so what is left is the open P&L.
-        assert summary["pnl"] == pytest.approx(summary["unrealized"])
-
-    def test_the_equity_history_is_preferred_to_the_holdings(self):
+    def test_a_refused_read_is_reported_with_its_reason(self):
         from dashboard.money import summarise
-
-        summary = summarise(
-            _account(equity=1000.0), _positions(), funding=pd.DataFrame(),
-            invested_estimate=800.0, invested_last_resort=900.0,
-        )
-
-        assert summary["invested"] == pytest.approx(800.0)
-        assert summary["invested_basis"] == "history"
-
-    def test_real_deposits_beat_both_stand_ins(self):
-        from dashboard.money import summarise
-
-        summary = summarise(
-            _account(equity=1000.0), _positions(),
-            funding=_funding({"net_amount": 700.0}),
-            invested_estimate=800.0, invested_last_resort=900.0,
-        )
-
-        assert summary["invested"] == pytest.approx(700.0)
-        assert summary["invested_basis"] == "funding"
-
-    def test_an_unreadable_account_invents_nothing(self):
-        from dashboard.money import paid_in_from_holdings
-
-        assert paid_in_from_holdings({}, _positions()) is None
-        assert paid_in_from_holdings(None, None) is None
-
-    def test_the_rough_estimate_says_what_it_assumes(self):
-        from dashboard.money import summarise
-        from dashboard.views.today import money_lines
+        from dashboard.views.today import money_problem
 
         refused = pd.DataFrame()
         refused.attrs["status"] = "error"
         refused.attrs["reason"] = "403 forbidden"
 
-        summary = summarise(
-            _account(equity=1000.0), _positions(), funding=refused,
-            invested_last_resort=900.0,
+        problem = money_problem(summarise(_account(), _positions(), funding=refused))
+
+        assert problem and "refused" in problem and "403 forbidden" in problem
+        assert "not estimated" in problem
+        assert "Everything else on this page is live." in problem
+
+    def test_an_account_with_no_deposits_is_worded_as_a_fact_not_a_fault(self):
+        from dashboard.money import summarise
+        from dashboard.views.today import money_problem
+
+        none_recorded = pd.DataFrame()
+        none_recorded.attrs["status"] = "empty"
+
+        problem = money_problem(
+            summarise(_account(), _positions(), funding=none_recorded)
         )
-        lines = " ".join(money_lines(summary, "error", "503 unavailable"))
 
-        assert "rough estimate" in lines
-        assert "403 forbidden" in lines and "503 unavailable" in lines
-        assert "break-even" in lines
+        assert problem and "records no deposits" in problem
+        assert "refused" not in problem
 
-    def test_the_label_marks_which_stand_in_was_used(self):
-        from dashboard.views.today import _ESTIMATE_SUFFIX
+    def test_nothing_is_reported_when_the_figure_is_known(self):
+        from dashboard.money import summarise
+        from dashboard.views.today import money_problem
 
-        assert _ESTIMATE_SUFFIX["history"].strip() == "(estimated)"
-        assert _ESTIMATE_SUFFIX["holdings"].strip() == "(rough estimate)"
-        assert "funding" not in _ESTIMATE_SUFFIX, "real deposits need no caveat"
+        summary = summarise(_account(), _positions(),
+                            funding=_funding({"net_amount": 800.0}))
+
+        assert money_problem(summary) is None
+
+    def test_the_captions_claim_nothing_when_paid_in_is_missing(self):
+        """No "estimated", no "approximate", no stand-in wording at all."""
+        from dashboard.money import summarise
+        from dashboard.views.today import money_lines
+
+        refused = pd.DataFrame()
+        refused.attrs["status"] = "error"
+
+        lines = " ".join(money_lines(
+            summarise(_account(), _positions(), funding=refused)
+        )).lower()
+
+        for word in ("estimate", "approximate", "rough", "break-even"):
+            assert word not in lines
+
+    def test_no_label_carries_an_estimate_caveat_any_more(self):
+        import dashboard.views.today as today
+
+        assert not hasattr(today, "_ESTIMATE_SUFFIX")
