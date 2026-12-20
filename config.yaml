@@ -232,34 +232,34 @@ discovery:
   # Lower it as the bot earns trust; 0.0 auto-approves everything.
   auto_approve_min_score: 7.5
 
-  # ── Earnings momentum (Finnhub) — OFF by default ────────────────
+  # ── Earnings momentum (Finnhub) — ON, SHADOW-ONLY ───────────────
   # Surfaces tickers that beat EPS estimates in the lookback window, ranked by
   # surprise size and confirmed where possible by an improving analyst
   # recommendation mix. One calendar call per scan plus at most
   # earnings_max_enrich_calls recommendation calls, to stay inside the free tier.
-  # Scores 7.5 and up (a 5% beat), so a qualifying beat clears
-  # auto_approve_min_score on its own and enters the pipeline without a human
-  # clicking Approve. Turn on deliberately.
-  earnings_scanner_enabled:    false
+  # Scores 7.5 and up (a 5% beat), so a qualifying beat WOULD clear
+  # auto_approve_min_score on its own — but while "earnings" is in
+  # shadow_sources below, its picks are recorded only and never trade.
+  earnings_scanner_enabled:    true   # ON, shadow-only (see shadow_sources)
   earnings_lookback_days:      7
   earnings_min_surprise_pct:   5.0
   earnings_max_enrich_calls:   10
   earnings_spike_cap:          50.0
 
-  # ── Price strength — OFF by default ─────────────────────────────
+  # ── Price strength — ON, SHADOW-ONLY ────────────────────────────
   # Computed entirely from OHLCV already in the Parquet store: no API calls.
   # Surfaces tickers near a 52-week high, on above-average volume, that are
   # also outperforming the benchmark over ~3 and ~6 months. Can only see
   # tickers whose history is already stored, so it mainly re-surfaces names
   # discovered earlier; new names still arrive via the news/movers scanners.
-  price_strength_enabled:          false
+  price_strength_enabled:          true   # ON, shadow-only (see shadow_sources)
   price_strength_benchmark:        SPY
   price_strength_pct_of_52w_high:  0.95
   price_strength_min_volume_ratio: 1.2
   price_strength_min_rel_3m:       0.05
   price_strength_min_rel_6m:       0.10
 
-  # ── Shadow run — OFF by default ─────────────────────────────────
+  # ── Shadow run — ON ─────────────────────────────────────────────
   # shadow_log_enabled records every screened candidate (ticker, source, score,
   # date, price at pick) to data/discovery/shadow/YYYY-MM.parquet. Recording on
   # its own changes no behaviour — it just builds the evidence.
@@ -267,15 +267,17 @@ discovery:
   # one of them is recorded and dropped, never reaching the watchlist or the
   # trading universe. A candidate a live source also found is unaffected.
   #
-  # To shadow-run the two new sources for a few weeks, set:
-  #   earnings_scanner_enabled: true
-  #   price_strength_enabled:   true
-  #   shadow_log_enabled:       true
-  #   shadow_sources:           ["earnings", "strength"]
-  # Then score them with:  python scripts/shadow_report.py
+  # The two new sources are running in shadow: their picks are recorded and
+  # then dropped, so they cannot trade. The live sources (news, movers, reddit)
+  # are unaffected and are logged too, as the baseline to compare against.
+  # Score them with:  python scripts/shadow_report.py
   # or read the Shadow Run section on the dashboard's Discovery page.
-  shadow_log_enabled: false
-  shadow_sources:     []
+  # Give it 3-4 weeks of picks before drawing a conclusion, and judge a source
+  # on its excess vs the benchmark across all three horizons, not one good week.
+  # To let a source trade for real, remove it from shadow_sources — that is the
+  # decision this run exists to inform, so do not make it early.
+  shadow_log_enabled: true
+  shadow_sources:     ["earnings", "strength"]
 
   # ── Candidate ranking weights ───────────────────────────────────
   # Multiplier on each source's raw signal when ranking. Reddit is deliberately
