@@ -151,6 +151,18 @@ class DiscoveryConfig(BaseModel):
     news_lookback_hours:  int        = 48
     auto_approve:         bool       = False  # True for paper trading, False for live
 
+    # ── Hybrid approval gate ─────────────────────────────────────
+    # With auto_approve true, only candidates whose discovery_score reaches this
+    # cutoff are auto-approved into the trading universe. Anything below it is
+    # parked as CANDIDATE and waits for a human to click Approve in the
+    # dashboard. This is the DISCOVERY score (raw source signal x source weight),
+    # not the per-signal trade confidence — signals.min_confidence still gates
+    # every order afterwards, for auto-approved and hand-approved names alike.
+    # 7.5 is the lowest score an earnings beat at earnings_min_surprise_pct can
+    # reach (5.0 x 1.5), so fundamental evidence clears it while ordinary
+    # chatter does not. Set to 0.0 to auto-approve everything (old behaviour).
+    auto_approve_min_score: float = 7.5
+
     # ── Earnings momentum scanner (Finnhub) ──────────────────────
     # Tickers that recently beat EPS estimates, optionally confirmed by an
     # improving analyst recommendation mix. Opt-in: see config.yaml.

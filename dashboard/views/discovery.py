@@ -158,9 +158,28 @@ def render_discovery_page() -> None:
     if candidates_df.empty:
         st.info("No candidate tickers found. Run a scan to discover trending stocks.")
     else:
-        # Sort by mention_spike descending
-        if "mention_spike" in candidates_df.columns:
+        # Rank by discovery score when present (newer rows), else mention spike.
+        if "discovery_score" in candidates_df.columns and candidates_df["discovery_score"].notna().any():
+            candidates_df = candidates_df.sort_values("discovery_score", ascending=False)
+        elif "mention_spike" in candidates_df.columns:
             candidates_df = candidates_df.sort_values("mention_spike", ascending=False)
+
+        # Explain why these are waiting rather than already trading.
+        try:
+            from src.config import get_config as _get_config
+            _disc = _get_config().discovery
+            if getattr(_disc, "auto_approve", False):
+                st.caption(
+                    f"Auto-approval is on with a cutoff of "
+                    f"{getattr(_disc, 'auto_approve_min_score', 0.0):.1f}. "
+                    "These names scored below it, so they are waiting on you. "
+                    "Approving one adds it to the trading universe — its signals "
+                    "still have to clear the confidence gate and every risk rule."
+                )
+            else:
+                st.caption("Auto-approval is off — every discovered name waits for you here.")
+        except Exception:
+            pass
 
         # ── Compute current signal for each candidate ─────────────────────────
         @st.cache_data(ttl=300, show_spinner=False)
@@ -196,7 +215,7 @@ def render_discovery_page() -> None:
 
         # Display table with action buttons
         display_cols = [
-            "ticker", "company_name", "sector", "mention_spike",
+            "ticker", "company_name", "sector", "discovery_score", "mention_spike",
             "avg_sentiment", "sources", "latest_price", "market_cap", "added_at",
         ]
         show_cols = [c for c in display_cols if c in candidates_df.columns]
@@ -205,6 +224,7 @@ def render_discovery_page() -> None:
             "ticker":        "Ticker",
             "company_name":  "Company",
             "sector":        "Sector",
+            "discovery_score": "Score",
             "mention_spike": "Mention Spike",
             "avg_sentiment": "Sentiment",
             "sources":       "Sources",
@@ -220,6 +240,10 @@ def render_discovery_page() -> None:
         ))
 
         # Format numeric columns
+        if "Score" in display_df.columns:
+            display_df["Score"] = display_df["Score"].apply(
+                lambda v: f"{v:.1f}" if pd.notna(v) else "—"
+            )
         if "Mention Spike" in display_df.columns:
             display_df["Mention Spike"] = display_df["Mention Spike"].apply(
                 lambda v: f"{v:.1f}x" if pd.notna(v) else "—"
