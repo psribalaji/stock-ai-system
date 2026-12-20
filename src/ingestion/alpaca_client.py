@@ -184,12 +184,24 @@ class AlpacaClient:
                 if not page_token:
                     break
         except Exception as e:
+            # "The broker refused the request" and "this account has no
+            # deposits" are different answers, and the dashboard says different
+            # things about them — so the reason travels with the result. The
+            # text is the API's own message; it carries no credentials.
             logger.warning(f"Could not fetch funding history: {e}")
-            return pd.DataFrame()
+            failed = pd.DataFrame()
+            failed.attrs["status"] = "error"
+            failed.attrs["reason"] = str(e)[:200]
+            return failed
 
         if not rows:
-            return pd.DataFrame()
-        return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+            empty = pd.DataFrame()
+            empty.attrs["status"] = "empty"
+            return empty
+
+        frame = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+        frame.attrs["status"] = "ok"
+        return frame
 
     def get_positions(self) -> pd.DataFrame:
         """Get all open positions as a DataFrame."""
