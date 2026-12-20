@@ -18,13 +18,16 @@ if str(_ROOT) not in sys.path:
 
 def render_report_card_page() -> None:
     st.header("📝 Report Card")
-    mode = cfg.trading.mode.upper()
-    st.caption(f"How is the system performing? A summary of {mode} trading results.")
 
     from src.ingestion.storage import ParquetStore
     from src.config import get_config
 
+    # cfg has to be bound before it is read — this line used to sit below the
+    # caption, so the page raised UnboundLocalError every single time.
     cfg = get_config()
+    mode = cfg.trading.mode.upper()
+    st.caption(f"How is the system performing? A summary of {mode} trading results.")
+
     store = ParquetStore(cfg.data.storage_path)
 
     period = st.selectbox("Period", ["Last 7 days", "Last 30 days", "Last 90 days", "All time"])
