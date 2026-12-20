@@ -205,8 +205,11 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   dividends; it is labelled "banked", never presented as a clean trading
   result. "Paid in" comes from the broker's funding history
   (`AlpacaClient.get_funding_history()`, CSD/CSW/JNLC); when that cannot be
-  read, every figure derived from it is `None` and the page says so rather than
-  showing a result of nothing. A day's change is shown only while the market is
+  read, the page falls back to `money.paid_in_estimate()` — the first value the
+  account was ever recorded at — and labels the figure an estimate. The client
+  marks the funding frame `status` ok/empty/error (with `reason`) in
+  `DataFrame.attrs`, because "the broker refused" and "this account has no
+  deposit records" need different words, and a paper account is the second. A day's change is shown only while the market is
   open: a bare `+0` on a Sunday reads as a flat day instead of no day at all.
   No real amounts belong in code, comments, tests, commits or PR text — the
   repo is public.

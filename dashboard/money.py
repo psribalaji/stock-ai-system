@@ -65,10 +65,16 @@ def net_deposits(funding: Optional[pd.DataFrame]) -> dict:
         None). Every amount is None when the history is unavailable — which is
         different from an account that was never funded, and the page says so.
     """
-    empty = {"paid_in": None, "taken_out": None, "net": None, "since": None}
-    if funding is None or not isinstance(funding, pd.DataFrame) or funding.empty:
+    empty = {"paid_in": None, "taken_out": None, "net": None, "since": None,
+             "status": "unknown", "reason": None}
+    if funding is None or not isinstance(funding, pd.DataFrame):
         return empty
-    if "net_amount" not in funding.columns:
+    if funding.empty or "net_amount" not in funding.columns:
+        # The client marks a refused call differently from an account with no
+        # recorded deposits, and the page says different things about them.
+        attrs = getattr(funding, "attrs", {}) or {}
+        empty["status"] = attrs.get("status", "unknown")
+        empty["reason"] = attrs.get("reason")
         return empty
 
     amounts = pd.to_numeric(funding["net_amount"], errors="coerce").fillna(0.0)
@@ -86,7 +92,41 @@ def net_deposits(funding: Optional[pd.DataFrame]) -> dict:
         "taken_out": taken_out,
         "net": paid_in - taken_out,
         "since": min(dates) if dates else None,
+        "status": "ok",
+        "reason": None,
     }
+
+
+def paid_in_estimate(history: Optional[pd.DataFrame]) -> Optional[float]:
+    """
+    A stand-in for "money paid in", from the broker's own equity history.
+
+    The first day the account held anything is the day it was funded, so that
+    day's value is what was put in — near enough to show, as long as it is
+    labelled an estimate. It misses later deposits, which is why it is only
+    used when the funding history itself cannot be read.
+
+    Args:
+        history: An ALL-TIME AlpacaClient.get_portfolio_history() result.
+
+    Returns:
+        The earliest recorded equity, or None when there is no history.
+    """
+    if history is None or not isinstance(history, pd.DataFrame) or history.empty:
+        return None
+    if "equity" not in history.columns:
+        return None
+
+    values = pd.to_numeric(history["equity"], errors="coerce").dropna()
+    values = values[values > 0]
+    if values.empty:
+        return None
+    if "date" in history.columns:
+        ordered = history.loc[values.index].copy()
+        ordered["date"] = pd.to_datetime(ordered["date"], errors="coerce")
+        ordered = ordered.sort_values("date")
+        return float(ordered.iloc[0]["equity"])
+    return float(values.iloc[0])
 
 
 def position_totals(positions: Optional[pd.DataFrame]) -> dict:
@@ -140,6 +180,7 @@ def summarise(
     market_open: bool = False,
     benchmark_pct: Optional[float] = None,
     benchmark_name: str = "SPY",
+    invested_estimate: Optional[float] = None,
 ) -> dict:
     """
     Everything the money section shows, as numbers.
@@ -151,6 +192,9 @@ def summarise(
         market_open:    Whether the market is open right now.
         benchmark_pct:  Benchmark return over the same period, if known.
         benchmark_name: What to call it on the page.
+        invested_estimate: Stand-in for "paid in" — see paid_in_estimate() —
+                        used only when the funding history cannot be read, and
+                        marked as an estimate so the page can say so.
 
     Returns:
         Dict of figures. A figure that cannot be worked out is None rather than
@@ -168,6 +212,15 @@ def summarise(
     totals = position_totals(positions)
     deposits = net_deposits(funding)
     invested = deposits["net"]
+
+    # The funding history is the one figure that comes from a separate call, and
+    # it is the one the reader cares about most. When it cannot be had, fall
+    # back to the broker's equity history rather than showing a dash where the
+    # answer should be.
+    invested_is_estimate = False
+    if invested is None and invested_estimate is not None:
+        invested = float(invested_estimate)
+        invested_is_estimate = True
 
     pnl = None if (value is None or invested is None) else value - invested
     unrealized = totals["unrealized"] if totals["count"] else 0.0
@@ -193,6 +246,9 @@ def summarise(
 
         # What was put in, and what came of it
         "invested": invested,
+        "invested_is_estimate": invested_is_estimate,
+        "funding_status": deposits["status"],
+        "funding_reason": deposits["reason"],
         "funded_since": deposits["since"],
         "pnl": pnl,
         "pnl_pct": _pct(pnl, invested),

@@ -538,10 +538,30 @@ def money_lines(summary: dict) -> list[str]:
     lines: list[str] = []
 
     since = summary.get("funded_since")
+    status = summary.get("funding_status")
+
     if summary.get("invested") is None:
+        if status == "error":
+            reason = summary.get("funding_reason")
+            tail = f" ({reason})" if reason else ""
+            lines.append(
+                "The broker refused the request for the funding history"
+                f"{tail}, so “paid in” and the overall result are unavailable. "
+                "Everything else is live."
+            )
+        else:
+            lines.append(
+                "The broker records no deposits for this account, so “paid in” "
+                "and the overall result are unavailable. Everything else is live."
+            )
+    elif summary.get("invested_is_estimate"):
+        why = ("the broker refused the request for the funding history"
+               if status == "error" else
+               "the broker records no deposits for this account")
         lines.append(
-            "Could not read the funding history, so “paid in” and the overall "
-            "result are unavailable. Everything else is live."
+            f"“Paid in” is estimated from the first value the account was ever "
+            f"recorded at, because {why}. Later deposits would not be counted, "
+            "so treat the overall result as approximate."
         )
     elif since:
         lines.append(f"Paid in since {since}.")
@@ -580,7 +600,7 @@ def money_lines(summary: dict) -> list[str]:
 
 def _render_money(open_now: bool) -> None:
     """The money section: paid in, what it is worth now, and the difference."""
-    from dashboard.money import net_deposits, summarise
+    from dashboard.money import net_deposits, paid_in_estimate, summarise
 
     account = _load_account()
     if not account:
@@ -591,20 +611,31 @@ def _render_money(open_now: bool) -> None:
         return
 
     funding = _load_funding()
+    deposits = net_deposits(funding)
+
+    # "Paid in" is the figure the reader cares about most, and it is the only
+    # one that needs its own call. When that call cannot be made — a key without
+    # permission for account activities, an account the broker records no
+    # deposits for — fall back to the equity history rather than showing a dash.
+    estimate = None
+    if deposits["net"] is None:
+        estimate = paid_in_estimate(_load_history(None, None))
+
     summary = summarise(
         account,
         _load_positions(),
         funding=funding,
         market_open=open_now,
-        benchmark_pct=_load_benchmark_pct(net_deposits(funding)["since"], BENCHMARK),
+        benchmark_pct=_load_benchmark_pct(deposits["since"], BENCHMARK),
         benchmark_name=BENCHMARK,
+        invested_estimate=estimate,
     )
 
     st.subheader("Your money")
 
     row1 = st.columns(3)
     row1[0].metric(
-        "Paid in",
+        "Paid in" + (" (estimated)" if summary.get("invested_is_estimate") else ""),
         _fmt_money(summary["invested"]),
         help="Deposits minus withdrawals — your own money, not the system's.",
     )
