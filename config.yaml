@@ -218,3 +218,39 @@ discovery:
     - stockmarket
   news_lookback_hours:  48
   auto_approve:         true    # Safe: screener filters + confidence gate + all risk rules still apply
+
+  # ── Earnings momentum (Finnhub) — OFF by default ────────────────
+  # Surfaces tickers that beat EPS estimates in the lookback window, ranked by
+  # surprise size and confirmed where possible by an improving analyst
+  # recommendation mix. One calendar call per scan plus at most
+  # earnings_max_enrich_calls recommendation calls, to stay inside the free tier.
+  # Turn on deliberately: with auto_approve true, anything surfaced here can
+  # reach the signal pipeline without a human clicking Approve.
+  earnings_scanner_enabled:    false
+  earnings_lookback_days:      7
+  earnings_min_surprise_pct:   5.0
+  earnings_max_enrich_calls:   10
+  earnings_spike_cap:          50.0
+
+  # ── Price strength — OFF by default ─────────────────────────────
+  # Computed entirely from OHLCV already in the Parquet store: no API calls.
+  # Surfaces tickers near a 52-week high, on above-average volume, that are
+  # also outperforming the benchmark over ~3 and ~6 months. Can only see
+  # tickers whose history is already stored, so it mainly re-surfaces names
+  # discovered earlier; new names still arrive via the news/movers scanners.
+  price_strength_enabled:          false
+  price_strength_benchmark:        SPY
+  price_strength_pct_of_52w_high:  0.95
+  price_strength_min_volume_ratio: 1.2
+  price_strength_min_rel_3m:       0.05
+  price_strength_min_rel_6m:       0.10
+
+  # ── Candidate ranking weights ───────────────────────────────────
+  # Multiplier on each source's raw signal when ranking. Reddit is deliberately
+  # lowest — a small extra signal, not a reason to buy. Unlisted sources = 1.0.
+  source_weights:
+    earnings: 1.5
+    strength: 1.4
+    news:     1.0
+    movers:   0.8
+    reddit:   0.5

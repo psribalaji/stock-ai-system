@@ -1,6 +1,20 @@
 """
-discovery/trend_scanner.py — Scans news and Reddit for trending tickers
-not already in the configured asset universe.
+discovery/trend_scanner.py — Surfaces tickers not already in the configured
+asset universe.
+
+Sources, highest-weighted first (see DiscoveryConfig.source_weights):
+  earnings — recent EPS beats, optionally confirmed by an improving analyst
+             recommendation mix (Finnhub). Off by default.
+  strength — near a 52-week high on above-average volume and outperforming the
+             benchmark over ~3 and ~6 months, computed from stored OHLCV with
+             no API calls. Off by default.
+  news     — ticker mention velocity in Finnhub market news.
+  movers   — today's top % gainers (Alpaca screener).
+  reddit   — mention spikes via ApeWisdom. Deliberately the lowest weight: a
+             small extra signal, not a reason to buy.
+
+Everything surfaced here still goes through StockScreener, the confidence gate
+and every RiskManager rule before it can become an order.
 """
 from __future__ import annotations
 
@@ -9,11 +23,20 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 from loguru import logger
 
 from src.config import get_config
+
+
+# ── Price-strength windows, in trading bars ────────────────────────────────
+_STRENGTH_52W_BARS  = 252   # ~52 weeks
+_STRENGTH_6M_BARS   = 126   # ~6 months
+_STRENGTH_3M_BARS   = 63    # ~3 months
+_STRENGTH_VOL_BARS  = 50    # volume average window
+_STRENGTH_MIN_BARS  = _STRENGTH_6M_BARS + 1   # need a full 6m lookback to score
 
 
 # ── Blocklist for Reddit — common English words that look like tickers ──────
@@ -82,6 +105,9 @@ class TrendingTicker:
     first_seen:    datetime
     price:         float         # latest price from Polygon
     market_cap:    float         # from Polygon
+    # Ranking score: mention_spike weighted by source (see DiscoveryConfig.source_weights).
+    # Set by TrendScanner.scan(); 0.0 when a ticker is built outside that path.
+    discovery_score: float = 0.0
 
 
 class TrendScanner:
@@ -107,14 +133,34 @@ class TrendScanner:
             self.config.assets.all_tradeable + self.config.assets.watchlist
         )
 
+        disc = getattr(self.config, "discovery", None)
+
         news_results   = self._scan_news_velocity()
         reddit_results = self._scan_apewisdom()
         movers_results = self._scan_market_movers()
 
+        # Fundamental / price-based sources, each behind its own config flag so
+        # they can be enabled one at a time on a live account.
+        earnings_results: list[TrendingTicker] = []
+        if getattr(disc, "earnings_scanner_enabled", False):
+            earnings_results = self._scan_earnings_momentum()
+        else:
+            logger.debug("[TrendScanner] Earnings scanner disabled")
+
+        strength_results: list[TrendingTicker] = []
+        if getattr(disc, "price_strength_enabled", False):
+            strength_results = self._scan_price_strength()
+        else:
+            logger.debug("[TrendScanner] Price strength scanner disabled")
+
         # Merge: deduplicate by ticker, aggregate across sources
         merged: dict[str, TrendingTicker] = {}
 
-        for tt in news_results + reddit_results + movers_results:
+        all_results = (
+            earnings_results + strength_results
+            + news_results + movers_results + reddit_results
+        )
+        for tt in all_results:
             if tt.ticker in existing:
                 continue
             if tt.ticker in merged:
@@ -136,12 +182,330 @@ class TrendScanner:
             else:
                 merged[tt.ticker] = tt
 
-        # Sort by mention_spike descending, return top N
+        # Score each candidate by its raw signal weighted by source, so that a
+        # Reddit-only mention ranks below an earnings beat or a confirmed
+        # strength breakout of the same raw magnitude.
+        for tt in merged.values():
+            tt.discovery_score = round(tt.mention_spike * self._source_weight(tt.sources), 3)
+
         max_candidates = getattr(getattr(self.config, "discovery", None), "max_candidates", 20)
-        ranked = sorted(merged.values(), key=lambda x: x.mention_spike, reverse=True)
+        ranked = sorted(
+            merged.values(),
+            key=lambda x: (x.discovery_score, x.mention_spike),
+            reverse=True,
+        )
         return ranked[:max_candidates]
 
+    def _source_weight(self, sources: list[str]) -> float:
+        """
+        Ranking weight for a candidate, taken from its highest-weighted source.
+
+        A ticker found by several scanners is ranked on its strongest evidence,
+        so adding a Reddit mention can never drag a fundamental signal down.
+
+        Args:
+            sources: Source tags on the candidate, e.g. ["earnings", "reddit"].
+
+        Returns:
+            Weight multiplier; 1.0 when no source is configured.
+        """
+        weights = getattr(getattr(self.config, "discovery", None), "source_weights", None) or {}
+        if not sources:
+            return 1.0
+        return max(float(weights.get(s, 1.0)) for s in sources)
+
     # ── Sub-scanners ──────────────────────────────────────────────────────────
+
+    def _scan_earnings_momentum(self) -> list[TrendingTicker]:
+        """
+        Surface tickers that recently beat EPS estimates, via Finnhub.
+
+        Companies that beat estimates — especially when analysts then revise
+        upward — tend to drift up for weeks afterwards, which is a slower and
+        more durable signal than same-day price or chatter spikes.
+
+        Rate limits: one earnings_calendar call covers the whole window, then at
+        most ``earnings_max_enrich_calls`` recommendation_trends calls (one per
+        candidate, best surprises first) to check whether the analyst mix is
+        improving. Enrichment failures are non-fatal.
+
+        Returns:
+            List of TrendingTicker tagged ["earnings"], or [] on failure.
+        """
+        try:
+            import time as _time
+
+            import finnhub
+
+            from src.secrets import Secrets
+
+            disc         = getattr(self.config, "discovery", None)
+            lookback     = int(getattr(disc, "earnings_lookback_days", 7))
+            min_surprise = float(getattr(disc, "earnings_min_surprise_pct", 5.0))
+            max_enrich   = int(getattr(disc, "earnings_max_enrich_calls", 10))
+            spike_cap    = float(getattr(disc, "earnings_spike_cap", 50.0))
+
+            client = finnhub.Client(api_key=Secrets.finnhub_api_key())
+
+            now  = datetime.now(timezone.utc)
+            to   = now.date()
+            frm  = (now - timedelta(days=lookback)).date()
+
+            payload = client.earnings_calendar(
+                _from=frm.isoformat(), to=to.isoformat(), symbol=""
+            ) or {}
+            rows = payload.get("earningsCalendar") or []
+            if not rows:
+                logger.info("[TrendScanner] Earnings scan: no reports in window")
+                return []
+
+            existing = set(self.config.assets.all_tradeable + self.config.assets.watchlist)
+
+            # Rank by surprise size before enriching, so the capped number of
+            # follow-up calls is spent on the strongest beats.
+            beats: list[tuple[float, str]] = []
+            for row in rows:
+                symbol = (row.get("symbol") or "").upper()
+                if not symbol or symbol in existing or _is_non_common_share(symbol):
+                    continue
+                actual   = row.get("epsActual")
+                estimate = row.get("epsEstimate")
+                if actual is None or estimate is None:
+                    continue  # not reported yet, or no estimate to compare against
+                try:
+                    actual   = float(actual)
+                    estimate = float(estimate)
+                except (TypeError, ValueError):
+                    continue
+                if estimate == 0:
+                    continue  # surprise % is undefined against a zero estimate
+                surprise_pct = (actual - estimate) / abs(estimate) * 100.0
+                if surprise_pct < min_surprise:
+                    continue
+                beats.append((surprise_pct, symbol))
+
+            if not beats:
+                logger.info("[TrendScanner] Earnings scan: no beats above threshold")
+                return []
+
+            beats.sort(reverse=True)
+            # One row per ticker — a symbol can appear twice if Finnhub lists
+            # both a confirmed and a revised entry in the window.
+            seen: set[str] = set()
+            unique_beats = []
+            for surprise_pct, symbol in beats:
+                if symbol in seen:
+                    continue
+                seen.add(symbol)
+                unique_beats.append((surprise_pct, symbol))
+
+            results: list[TrendingTicker] = []
+            for idx, (surprise_pct, symbol) in enumerate(unique_beats):
+                sentiment = 0.5  # a beat alone is mildly positive
+                if idx < max_enrich:
+                    if idx:
+                        _time.sleep(1.1)  # stay under the free-tier per-minute cap
+                    if self._analyst_mix_improving(client, symbol):
+                        sentiment = 1.0
+
+                company_name, sector = self._get_sector_and_name(symbol)
+                price, market_cap    = self._get_price_and_market_cap(symbol)
+
+                results.append(TrendingTicker(
+                    ticker        = symbol,
+                    company_name  = company_name,
+                    sector        = sector,
+                    mention_count = 1,
+                    # Rank by surprise size, capped so one outlier cannot dominate.
+                    mention_spike = round(min(surprise_pct, spike_cap), 2),
+                    avg_sentiment = sentiment,
+                    sources       = ["earnings"],
+                    first_seen    = now,
+                    price         = price,
+                    market_cap    = market_cap,
+                ))
+
+            logger.info(
+                f"[TrendScanner] Earnings scan: {len(results)} tickers beat estimates "
+                f"by >= {min_surprise}% in the last {lookback}d"
+            )
+            return results
+
+        except Exception as e:
+            logger.warning(f"[TrendScanner] _scan_earnings_momentum failed: {e}")
+            return []
+
+    @staticmethod
+    def _analyst_mix_improving(client, symbol: str) -> bool:
+        """
+        True when the latest analyst recommendation mix is better than the prior
+        period — more strong-buy/buy, or fewer sell/strong-sell.
+
+        Args:
+            client: Finnhub client.
+            symbol: Stock symbol.
+
+        Returns:
+            False on any failure, so enrichment never blocks a candidate.
+        """
+        try:
+            trends = client.recommendation_trends(symbol) or []
+            if len(trends) < 2:
+                return False
+            latest, prior = trends[0], trends[1]   # Finnhub returns newest first
+
+            def _bull(t: dict) -> int:
+                return int(t.get("strongBuy", 0) or 0) + int(t.get("buy", 0) or 0)
+
+            def _bear(t: dict) -> int:
+                return int(t.get("strongSell", 0) or 0) + int(t.get("sell", 0) or 0)
+
+            return _bull(latest) > _bull(prior) or _bear(latest) < _bear(prior)
+        except Exception as e:
+            logger.debug(f"[TrendScanner] Recommendation trends failed for {symbol}: {e}")
+            return False
+
+    def _scan_price_strength(self) -> list[TrendingTicker]:
+        """
+        Surface tickers near a 52-week high, on above-average volume, that are
+        also outperforming the benchmark over roughly 3 and 6 months.
+
+        Computed entirely from OHLCV already in the Parquet store — no API calls
+        and no rate-limit cost. The trade-off is reach: it can only see tickers
+        whose history is already stored, so in practice it re-surfaces names
+        found earlier (including ones since expired or ignored) rather than
+        finding brand-new symbols. The news and movers scanners remain the way
+        new symbols enter.
+
+        Returns:
+            List of TrendingTicker tagged ["strength"], or [] on failure.
+        """
+        try:
+            from src.ingestion.storage import ParquetStore
+
+            disc          = getattr(self.config, "discovery", None)
+            benchmark     = str(getattr(disc, "price_strength_benchmark", "SPY") or "SPY").upper()
+            pct_of_high   = float(getattr(disc, "price_strength_pct_of_52w_high", 0.95))
+            min_vol_ratio = float(getattr(disc, "price_strength_min_volume_ratio", 1.2))
+            min_rel_3m    = float(getattr(disc, "price_strength_min_rel_3m", 0.05))
+            min_rel_6m    = float(getattr(disc, "price_strength_min_rel_6m", 0.10))
+
+            store   = ParquetStore(self.config.data.storage_path)
+            raw_dir = Path(self.config.data.storage_path) / "raw"
+            if not raw_dir.exists():
+                logger.debug("[TrendScanner] Price strength: no raw OHLCV directory")
+                return []
+
+            bench_df = store.load_ohlcv(benchmark)
+            if bench_df.empty or len(bench_df) < _STRENGTH_MIN_BARS:
+                logger.warning(
+                    f"[TrendScanner] Price strength: benchmark {benchmark} has too little "
+                    f"history ({len(bench_df)} bars) — skipping scan"
+                )
+                return []
+            bench_close = bench_df["close"].astype(float).reset_index(drop=True)
+
+            existing = set(self.config.assets.all_tradeable + self.config.assets.watchlist)
+            now      = datetime.now(timezone.utc)
+            results: list[TrendingTicker] = []
+
+            for path in sorted(raw_dir.glob("*.parquet")):
+                ticker = path.stem.upper()
+                if ticker in existing or ticker == benchmark or _is_non_common_share(ticker):
+                    continue
+                try:
+                    df = store.load_ohlcv(ticker)
+                except Exception as e:
+                    logger.debug(f"[TrendScanner] Price strength: could not load {ticker}: {e}")
+                    continue
+                metrics = self._strength_metrics(df, bench_close, pct_of_high)
+                if metrics is None:
+                    continue
+                if metrics["volume_ratio"] < min_vol_ratio:
+                    continue
+                if metrics["rel_3m"] < min_rel_3m or metrics["rel_6m"] < min_rel_6m:
+                    continue
+
+                results.append(TrendingTicker(
+                    ticker        = ticker,
+                    company_name  = "Unknown",   # StockScreener enriches and caches this
+                    sector        = "Unknown",
+                    mention_count = 1,
+                    # Rank by 6-month outperformance in percentage points.
+                    mention_spike = round(metrics["rel_6m"] * 100, 2),
+                    avg_sentiment = 1.0,
+                    sources       = ["strength"],
+                    first_seen    = now,
+                    price         = metrics["close"],
+                    market_cap    = 0.0,
+                ))
+
+            logger.info(f"[TrendScanner] Price strength scan: {len(results)} tickers qualified")
+            return results
+
+        except Exception as e:
+            logger.warning(f"[TrendScanner] _scan_price_strength failed: {e}")
+            return []
+
+    @staticmethod
+    def _strength_metrics(df, bench_close, pct_of_high: float) -> Optional[dict]:
+        """
+        Compute price-strength metrics for one ticker, aligned to the benchmark.
+
+        Args:
+            df:          OHLCV frame for the ticker, oldest row first.
+            bench_close: Benchmark close series, oldest first.
+            pct_of_high: Fraction of the 52-week high the close must reach.
+
+        Returns:
+            Dict with close, volume_ratio, rel_3m and rel_6m, or None when the
+            ticker has too little history or is not near its high.
+        """
+        if df is None or df.empty or len(df) < _STRENGTH_MIN_BARS:
+            return None
+        required = {"close", "high", "volume"}
+        if not required.issubset(df.columns):
+            return None
+
+        close  = df["close"].astype(float).reset_index(drop=True)
+        high   = df["high"].astype(float).reset_index(drop=True)
+        volume = df["volume"].astype(float).reset_index(drop=True)
+
+        last = float(close.iloc[-1])
+        if last <= 0:
+            return None
+
+        window_52w = high.iloc[-_STRENGTH_52W_BARS:] if len(high) >= _STRENGTH_52W_BARS else high
+        high_52w   = float(window_52w.max())
+        if high_52w <= 0 or last < pct_of_high * high_52w:
+            return None
+
+        vol_avg = float(volume.iloc[-_STRENGTH_VOL_BARS:].mean())
+        if vol_avg <= 0:
+            return None
+        volume_ratio = float(volume.iloc[-1]) / vol_avg
+
+        def _relative(bars: int) -> Optional[float]:
+            if len(close) <= bars or len(bench_close) <= bars:
+                return None
+            t_then = float(close.iloc[-(bars + 1)])
+            b_now  = float(bench_close.iloc[-1])
+            b_then = float(bench_close.iloc[-(bars + 1)])
+            if t_then <= 0 or b_then <= 0 or b_now <= 0:
+                return None
+            return (last / t_then - 1.0) - (b_now / b_then - 1.0)
+
+        rel_3m = _relative(_STRENGTH_3M_BARS)
+        rel_6m = _relative(_STRENGTH_6M_BARS)
+        if rel_3m is None or rel_6m is None:
+            return None
+
+        return {
+            "close":        last,
+            "volume_ratio": volume_ratio,
+            "rel_3m":       rel_3m,
+            "rel_6m":       rel_6m,
+        }
 
     def _scan_market_movers(self) -> list[TrendingTicker]:
         """

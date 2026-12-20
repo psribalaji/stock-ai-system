@@ -468,3 +468,429 @@ class TestUniverseManager:
         assert len(approved)   == 1
         assert candidates.iloc[0]["ticker"] == "BBB"
         assert approved.iloc[0]["ticker"]   == "AAA"
+
+
+# ── Candidate ranking by source weight ────────────────────────────────────────
+
+def _scanner(**discovery_overrides):
+    """TrendScanner with a stubbed config: empty universe, given discovery opts."""
+    from src.config import AppConfig, AssetsConfig, DiscoveryConfig
+    from src.discovery.trend_scanner import TrendScanner
+
+    cfg = AppConfig(
+        assets=AssetsConfig(stocks=[], crypto=[], etfs=[], watchlist=[]),
+        discovery=DiscoveryConfig(**discovery_overrides),
+    )
+    scanner = TrendScanner.__new__(TrendScanner)  # skip __init__ (loads real config)
+    scanner.config = cfg
+    return scanner
+
+
+def _no_other_sources(scanner):
+    """Silence the three pre-existing scanners so a test sees one source only."""
+    scanner._scan_news_velocity = MagicMock(return_value=[])
+    scanner._scan_apewisdom     = MagicMock(return_value=[])
+    scanner._scan_market_movers = MagicMock(return_value=[])
+    scanner._scan_earnings_momentum = MagicMock(return_value=[])
+    scanner._scan_price_strength    = MagicMock(return_value=[])
+
+
+class TestSourceWeighting:
+    """Reddit chatter must rank below fundamental and price-based evidence."""
+
+    def test_weight_per_source(self):
+        s = _scanner()
+        assert s._source_weight(["earnings"]) == 1.5
+        assert s._source_weight(["strength"]) == 1.4
+        assert s._source_weight(["news"]) == 1.0
+        assert s._source_weight(["movers"]) == 0.8
+        assert s._source_weight(["reddit"]) == 0.5
+
+    def test_unknown_source_defaults_to_one(self):
+        assert _scanner()._source_weight(["something-new"]) == 1.0
+
+    def test_no_source_defaults_to_one(self):
+        assert _scanner()._source_weight([]) == 1.0
+
+    def test_multi_source_uses_strongest_evidence(self):
+        # Adding a Reddit mention must never drag an earnings beat down
+        assert _scanner()._source_weight(["reddit", "earnings"]) == 1.5
+
+    def test_earnings_outranks_reddit_at_equal_raw_signal(self):
+        s = _scanner(earnings_scanner_enabled=True)
+        _no_other_sources(s)
+        s._scan_earnings_momentum = MagicMock(
+            return_value=[_make_trending("AAA", mention_spike=10.0, sources=["earnings"])]
+        )
+        s._scan_apewisdom = MagicMock(
+            return_value=[_make_trending("BBB", mention_spike=10.0, sources=["reddit"])]
+        )
+
+        ranked = s.scan()
+
+        assert [t.ticker for t in ranked] == ["AAA", "BBB"]
+        assert ranked[0].discovery_score == 15.0   # 10.0 * 1.5
+        assert ranked[1].discovery_score == 5.0    # 10.0 * 0.5
+
+    def test_strength_outranks_reddit_at_equal_raw_signal(self):
+        s = _scanner(price_strength_enabled=True)
+        _no_other_sources(s)
+        s._scan_price_strength = MagicMock(
+            return_value=[_make_trending("AAA", mention_spike=10.0, sources=["strength"])]
+        )
+        s._scan_apewisdom = MagicMock(
+            return_value=[_make_trending("BBB", mention_spike=10.0, sources=["reddit"])]
+        )
+
+        assert [t.ticker for t in s.scan()] == ["AAA", "BBB"]
+
+    def test_strong_reddit_spike_still_loses_to_comparable_earnings_beat(self):
+        s = _scanner(earnings_scanner_enabled=True)
+        _no_other_sources(s)
+        s._scan_earnings_momentum = MagicMock(
+            return_value=[_make_trending("AAA", mention_spike=10.0, sources=["earnings"])]
+        )
+        # 2.5x the raw signal, but chatter: 12.5 weighted vs 15.0
+        s._scan_apewisdom = MagicMock(
+            return_value=[_make_trending("BBB", mention_spike=25.0, sources=["reddit"])]
+        )
+
+        assert [t.ticker for t in s.scan()] == ["AAA", "BBB"]
+
+
+class TestNewScannersAreGated:
+    """Both new sources are opt-in, so a live bot is unchanged until enabled."""
+
+    def test_disabled_by_default(self):
+        from src.config import DiscoveryConfig
+        d = DiscoveryConfig()
+        assert d.earnings_scanner_enabled is False
+        assert d.price_strength_enabled is False
+
+    def test_scan_skips_both_when_disabled(self):
+        s = _scanner()
+        s._scan_news_velocity = MagicMock(return_value=[])
+        s._scan_apewisdom     = MagicMock(return_value=[])
+        s._scan_market_movers = MagicMock(return_value=[])
+        s._scan_earnings_momentum = MagicMock(return_value=[_make_trending("AAA")])
+        s._scan_price_strength    = MagicMock(return_value=[_make_trending("BBB")])
+
+        assert s.scan() == []
+        s._scan_earnings_momentum.assert_not_called()
+        s._scan_price_strength.assert_not_called()
+
+    def test_scan_runs_each_when_enabled(self):
+        s = _scanner(earnings_scanner_enabled=True, price_strength_enabled=True)
+        s._scan_news_velocity = MagicMock(return_value=[])
+        s._scan_apewisdom     = MagicMock(return_value=[])
+        s._scan_market_movers = MagicMock(return_value=[])
+        s._scan_earnings_momentum = MagicMock(return_value=[])
+        s._scan_price_strength    = MagicMock(return_value=[])
+
+        s.scan()
+
+        s._scan_earnings_momentum.assert_called_once()
+        s._scan_price_strength.assert_called_once()
+
+
+# ── Earnings momentum scanner ─────────────────────────────────────────────────
+
+def _earnings_row(symbol: str, actual, estimate) -> dict:
+    return {"symbol": symbol, "epsActual": actual, "epsEstimate": estimate}
+
+
+class TestEarningsMomentumScanner:
+
+    def _run(self, rows, scanner=None, trends=None):
+        s = scanner or _scanner(earnings_scanner_enabled=True)
+        s._get_sector_and_name    = MagicMock(return_value=("Technology", "Test Corp"))
+        s._get_price_and_market_cap = MagicMock(return_value=(100.0, 2_000_000_000.0))
+        client = MagicMock()
+        client.earnings_calendar.return_value = {"earningsCalendar": rows}
+        client.recommendation_trends.return_value = trends or []
+        with patch("finnhub.Client", return_value=client), \
+             patch("src.secrets.Secrets.finnhub_api_key", return_value="test-key"), \
+             patch("time.sleep"):
+            return s._scan_earnings_momentum(), client
+
+    def test_surfaces_a_beat_above_threshold(self):
+        results, _ = self._run([_earnings_row("AAA", 1.20, 1.00)])  # +20%
+        assert [r.ticker for r in results] == ["AAA"]
+        assert results[0].sources == ["earnings"]
+        assert results[0].mention_spike == 20.0
+
+    def test_ignores_a_miss(self):
+        results, _ = self._run([_earnings_row("AAA", 0.80, 1.00)])  # -20%
+        assert results == []
+
+    def test_ignores_beat_below_threshold(self):
+        results, _ = self._run([_earnings_row("AAA", 1.02, 1.00)])  # +2% < 5%
+        assert results == []
+
+    def test_ignores_unreported_and_estimateless_rows(self):
+        results, _ = self._run([
+            _earnings_row("AAA", None, 1.00),
+            _earnings_row("BBB", 1.50, None),
+            _earnings_row("CCC", 1.50, 0),      # undefined surprise %
+            _earnings_row("DDD", "n/a", "x"),   # unparseable
+        ])
+        assert results == []
+
+    def test_negative_estimate_beat_uses_absolute_denominator(self):
+        # Loss narrower than expected: -0.50 vs -1.00 estimate is a +50% surprise
+        results, _ = self._run([_earnings_row("AAA", -0.50, -1.00)])
+        assert [r.ticker for r in results] == ["AAA"]
+        assert results[0].mention_spike == 50.0
+
+    def test_surprise_is_capped_for_ranking(self):
+        results, _ = self._run([_earnings_row("AAA", 11.0, 1.00)])  # +1000%
+        assert results[0].mention_spike == 50.0  # earnings_spike_cap
+
+    def test_skips_tickers_already_in_universe(self):
+        from src.config import AppConfig, AssetsConfig, DiscoveryConfig
+        from src.discovery.trend_scanner import TrendScanner
+        cfg = AppConfig(
+            assets=AssetsConfig(stocks=["AAA"], crypto=[], etfs=[], watchlist=[]),
+            discovery=DiscoveryConfig(earnings_scanner_enabled=True),
+        )
+        s = TrendScanner.__new__(TrendScanner)
+        s.config = cfg
+        results, _ = self._run([_earnings_row("AAA", 1.50, 1.00)], scanner=s)
+        assert results == []
+
+    def test_skips_warrants_and_units(self):
+        results, _ = self._run([_earnings_row("ABCDW", 1.50, 1.00)])
+        assert results == []
+
+    def test_deduplicates_repeated_symbol(self):
+        results, _ = self._run([
+            _earnings_row("AAA", 1.20, 1.00),
+            _earnings_row("AAA", 1.30, 1.00),
+        ])
+        assert [r.ticker for r in results] == ["AAA"]
+        assert results[0].mention_spike == 30.0  # keeps the strongest
+
+    def test_ranks_bigger_surprises_first(self):
+        results, _ = self._run([
+            _earnings_row("AAA", 1.10, 1.00),   # +10%
+            _earnings_row("BBB", 1.40, 1.00),   # +40%
+        ])
+        assert [r.ticker for r in results] == ["BBB", "AAA"]
+
+    def test_enrichment_calls_are_capped(self):
+        import string
+        rows = [
+            _earnings_row(f"T{a}{b}", 2.0, 1.0)
+            for a in string.ascii_uppercase[:5]
+            for b in string.ascii_uppercase[:5]
+        ]
+        s = _scanner(earnings_scanner_enabled=True, earnings_max_enrich_calls=3)
+        results, client = self._run(rows, scanner=s)
+        assert len(results) == 25                       # all still surfaced
+        assert client.recommendation_trends.call_count == 3
+
+    def test_improving_analyst_mix_raises_sentiment(self):
+        trends = [{"strongBuy": 6, "buy": 4, "sell": 0, "strongSell": 0},
+                  {"strongBuy": 3, "buy": 4, "sell": 1, "strongSell": 0}]
+        results, _ = self._run([_earnings_row("AAA", 1.20, 1.00)], trends=trends)
+        assert results[0].avg_sentiment == 1.0
+
+    def test_flat_analyst_mix_keeps_base_sentiment(self):
+        trends = [{"strongBuy": 3, "buy": 4, "sell": 1, "strongSell": 0},
+                  {"strongBuy": 3, "buy": 4, "sell": 1, "strongSell": 0}]
+        results, _ = self._run([_earnings_row("AAA", 1.20, 1.00)], trends=trends)
+        assert results[0].avg_sentiment == 0.5
+
+    def test_empty_calendar_returns_empty(self):
+        results, _ = self._run([])
+        assert results == []
+
+    def test_api_failure_is_not_fatal(self):
+        s = _scanner(earnings_scanner_enabled=True)
+        client = MagicMock()
+        client.earnings_calendar.side_effect = RuntimeError("rate limited")
+        with patch("finnhub.Client", return_value=client), \
+             patch("src.secrets.Secrets.finnhub_api_key", return_value="k"):
+            assert s._scan_earnings_momentum() == []
+
+
+# ── Price strength scanner ────────────────────────────────────────────────────
+
+def _series(n: int, start: float, end: float, volume: float = 1_000_000.0) -> pd.DataFrame:
+    """Linear price path of n bars, with constant volume."""
+    closes = [start + (end - start) * i / (n - 1) for i in range(n)]
+    return pd.DataFrame({
+        "timestamp": pd.date_range("2024-01-01", periods=n, freq="B", tz="UTC"),
+        "open":   closes,
+        "high":   closes,
+        "low":    [c * 0.99 for c in closes],
+        "close":  closes,
+        "volume": [volume] * n,
+        "ticker": ["T"] * n,
+    })
+
+
+class TestPriceStrengthMetrics:
+
+    def _bench(self, n=200, start=100.0, end=100.0):
+        return _series(n, start, end)["close"].astype(float).reset_index(drop=True)
+
+    def test_strong_uptrend_qualifies(self):
+        from src.discovery.trend_scanner import TrendScanner
+        df = _series(200, 50.0, 100.0)          # doubles
+        m = TrendScanner._strength_metrics(df, self._bench(), 0.95)
+        assert m is not None
+        assert m["close"] == pytest.approx(100.0)
+        assert m["rel_6m"] > 0 and m["rel_3m"] > 0
+
+    def test_rejects_short_history(self):
+        from src.discovery.trend_scanner import TrendScanner
+        df = _series(50, 50.0, 100.0)
+        assert TrendScanner._strength_metrics(df, self._bench(), 0.95) is None
+
+    def test_rejects_ticker_far_below_52w_high(self):
+        from src.discovery.trend_scanner import TrendScanner
+        df = _series(200, 100.0, 60.0)          # downtrend, well off the high
+        assert TrendScanner._strength_metrics(df, self._bench(), 0.95) is None
+
+    def test_rejects_missing_columns(self):
+        from src.discovery.trend_scanner import TrendScanner
+        df = _series(200, 50.0, 100.0).drop(columns=["volume"])
+        assert TrendScanner._strength_metrics(df, self._bench(), 0.95) is None
+
+    def test_rejects_empty_frame(self):
+        from src.discovery.trend_scanner import TrendScanner
+        assert TrendScanner._strength_metrics(pd.DataFrame(), self._bench(), 0.95) is None
+
+    def test_volume_ratio_reflects_recent_surge(self):
+        from src.discovery.trend_scanner import TrendScanner
+        df = _series(200, 50.0, 100.0)
+        df.loc[df.index[-1], "volume"] = 5_000_000.0   # 5x the average
+        m = TrendScanner._strength_metrics(df, self._bench(), 0.95)
+        assert m["volume_ratio"] == pytest.approx(5.0, rel=0.15)
+
+    def test_relative_strength_is_measured_against_benchmark(self):
+        from src.discovery.trend_scanner import TrendScanner
+        df = _series(200, 50.0, 100.0)                 # ticker doubles
+        flat = TrendScanner._strength_metrics(df, self._bench(end=100.0), 0.95)
+        rising = TrendScanner._strength_metrics(df, self._bench(start=50.0, end=100.0), 0.95)
+        # Same ticker scores lower when the benchmark rose just as much
+        assert flat["rel_6m"] > rising["rel_6m"]
+        assert rising["rel_6m"] == pytest.approx(0.0, abs=1e-9)
+
+
+class TestPriceStrengthScanner:
+
+    def _run(self, store_data: dict, tmp_path, **opts):
+        """Run the scanner against a fake store backed by files in tmp_path."""
+        from src.config import AppConfig, AssetsConfig, DataConfig, DiscoveryConfig
+        from src.discovery.trend_scanner import TrendScanner
+
+        raw = tmp_path / "raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        for ticker in store_data:
+            (raw / f"{ticker}.parquet").touch()
+
+        cfg = AppConfig(
+            assets=AssetsConfig(stocks=[], crypto=[], etfs=[], watchlist=[]),
+            data=DataConfig(storage_path=str(tmp_path)),
+            discovery=DiscoveryConfig(price_strength_enabled=True, **opts),
+        )
+        s = TrendScanner.__new__(TrendScanner)
+        s.config = cfg
+
+        store = MagicMock()
+        store.load_ohlcv.side_effect = lambda t, *a, **k: store_data.get(t, pd.DataFrame())
+        with patch("src.ingestion.storage.ParquetStore", return_value=store):
+            return s._scan_price_strength()
+
+    def test_surfaces_a_strong_ticker(self, tmp_path):
+        results = self._run({
+            "SPY": _series(200, 100.0, 100.0),
+            "AAA": _series(200, 50.0, 100.0, volume=1_000_000.0),
+        }, tmp_path, price_strength_min_volume_ratio=0.5)
+        assert [r.ticker for r in results] == ["AAA"]
+        assert results[0].sources == ["strength"]
+        assert results[0].mention_spike > 0   # outperformance in percentage points
+
+    def test_excludes_the_benchmark_itself(self, tmp_path):
+        results = self._run({
+            "SPY": _series(200, 50.0, 100.0),
+        }, tmp_path, price_strength_min_volume_ratio=0.5)
+        assert results == []
+
+    def test_filters_on_volume_ratio(self, tmp_path):
+        results = self._run({
+            "SPY": _series(200, 100.0, 100.0),
+            "AAA": _series(200, 50.0, 100.0),
+        }, tmp_path, price_strength_min_volume_ratio=2.0)   # flat volume fails
+        assert results == []
+
+    def test_filters_on_relative_strength(self, tmp_path):
+        results = self._run({
+            "SPY": _series(200, 50.0, 100.0),   # benchmark doubles too
+            "AAA": _series(200, 50.0, 100.0),
+        }, tmp_path, price_strength_min_volume_ratio=0.5)
+        assert results == []                     # no outperformance
+
+    def test_skips_tickers_already_in_universe(self, tmp_path):
+        from src.config import AppConfig, AssetsConfig, DataConfig, DiscoveryConfig
+        from src.discovery.trend_scanner import TrendScanner
+        raw = tmp_path / "raw"; raw.mkdir(parents=True, exist_ok=True)
+        for t in ("SPY", "AAA"):
+            (raw / f"{t}.parquet").touch()
+        cfg = AppConfig(
+            assets=AssetsConfig(stocks=["AAA"], crypto=[], etfs=[], watchlist=[]),
+            data=DataConfig(storage_path=str(tmp_path)),
+            discovery=DiscoveryConfig(price_strength_enabled=True,
+                                      price_strength_min_volume_ratio=0.5),
+        )
+        s = TrendScanner.__new__(TrendScanner); s.config = cfg
+        data = {"SPY": _series(200, 100.0, 100.0), "AAA": _series(200, 50.0, 100.0)}
+        store = MagicMock()
+        store.load_ohlcv.side_effect = lambda t, *a, **k: data.get(t, pd.DataFrame())
+        with patch("src.ingestion.storage.ParquetStore", return_value=store):
+            assert s._scan_price_strength() == []
+
+    def test_missing_benchmark_history_skips_scan(self, tmp_path):
+        results = self._run({
+            "SPY": _series(10, 100.0, 100.0),    # too little history
+            "AAA": _series(200, 50.0, 100.0),
+        }, tmp_path, price_strength_min_volume_ratio=0.5)
+        assert results == []
+
+    def test_makes_no_api_calls(self, tmp_path):
+        """The whole point of this source: it reads stored data only."""
+        from src.config import AppConfig, AssetsConfig, DataConfig, DiscoveryConfig
+        from src.discovery.trend_scanner import TrendScanner
+        raw = tmp_path / "raw"; raw.mkdir(parents=True, exist_ok=True)
+        for t in ("SPY", "AAA"):
+            (raw / f"{t}.parquet").touch()
+        cfg = AppConfig(
+            assets=AssetsConfig(stocks=[], crypto=[], etfs=[], watchlist=[]),
+            data=DataConfig(storage_path=str(tmp_path)),
+            discovery=DiscoveryConfig(price_strength_enabled=True,
+                                      price_strength_min_volume_ratio=0.5),
+        )
+        s = TrendScanner.__new__(TrendScanner); s.config = cfg
+        data = {"SPY": _series(200, 100.0, 100.0), "AAA": _series(200, 50.0, 100.0)}
+        store = MagicMock()
+        store.load_ohlcv.side_effect = lambda t, *a, **k: data.get(t, pd.DataFrame())
+        with patch("src.ingestion.storage.ParquetStore", return_value=store), \
+             patch("finnhub.Client") as fh, \
+             patch("src.ingestion.polygon_client.PolygonClient") as poly:
+            s._scan_price_strength()
+        fh.assert_not_called()
+        poly.assert_not_called()
+
+    def test_store_failure_is_not_fatal(self, tmp_path):
+        from src.config import AppConfig, AssetsConfig, DataConfig, DiscoveryConfig
+        from src.discovery.trend_scanner import TrendScanner
+        cfg = AppConfig(
+            assets=AssetsConfig(stocks=[], crypto=[], etfs=[], watchlist=[]),
+            data=DataConfig(storage_path=str(tmp_path)),
+            discovery=DiscoveryConfig(price_strength_enabled=True),
+        )
+        s = TrendScanner.__new__(TrendScanner); s.config = cfg
+        with patch("src.ingestion.storage.ParquetStore", side_effect=RuntimeError("boom")):
+            assert s._scan_price_strength() == []
