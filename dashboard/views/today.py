@@ -43,9 +43,12 @@ NEAR_STOP_PCT = 2.0
 ALERT_LIMIT = 8
 CANDIDATE_LIMIT = 5
 
-# What the all-time return is compared against. A benchmark is only shown when
-# both its starting and current price can be read.
+# What the return is compared against. A benchmark is only shown when both its
+# starting and current price can be read. The ticker is what the data is fetched
+# under; MARKET_LABEL is what the reader sees, because "SPY" means nothing to
+# anyone who has not met it before.
 BENCHMARK = "SPY"
+MARKET_LABEL = "The market (S&P 500)"
 
 # Where the chosen window lives between reruns.
 _PERIOD_KEY = "today_period"
@@ -641,23 +644,22 @@ def money_lines(summary: dict) -> list[str]:
     realized = summary.get("realized")
     if realized is not None:
         lines.append(
-            f"Of that result, {_fmt_signed_money(realized)} is banked — closed "
-            "trades, fees and anything else that moved cash — and "
-            f"{_fmt_signed_money(summary.get('unrealized'))} is still riding on "
-            "open positions."
+            f"Of that, {_fmt_signed_money(realized)} is settled and already in "
+            "the account — finished trades, fees and anything else that moved "
+            f"cash — and {_fmt_signed_money(summary.get('unrealized'))} depends "
+            "on what you still hold, so it can still change."
         )
 
     bench = summary.get("benchmark_pct")
     if bench is not None:
-        name = summary.get("benchmark_name") or "the benchmark"
-        gap = summary.get("vs_benchmark_pct")
-        if gap is None:
-            lines.append(f"{name} returned {bench:+.1f}% over the same period.")
+        comparison = market_comparison(summary.get("pnl_pct"), bench)
+        if comparison:
+            lines.append(comparison)
         else:
-            verb = "ahead of" if gap >= 0 else "behind"
+            moved = "rose" if bench > 0 else "fell" if bench < 0 else "was flat"
             lines.append(
-                f"{name} returned {bench:+.1f}% over the same period — "
-                f"{abs(gap):.1f} points {verb} it."
+                f"The market (S&P 500) {moved} {abs(bench):.1f}% over the same "
+                "period."
             )
 
     if not summary.get("today_is_live"):
@@ -728,7 +730,8 @@ def _render_money(open_now: bool) -> None:
     row1[0].metric(
         "Paid in",
         _fmt_money(summary["invested"]),
-        help="Deposits minus withdrawals — your own money, not the system's.",
+        help="Money you put into the account, less anything you took back "
+             "out. This is yours — none of it was made by the system.",
     )
     row1[1].metric(
         "Worth now",
@@ -737,33 +740,39 @@ def _render_money(open_now: bool) -> None:
             f"{_fmt_signed_money(summary['today'])} today"
             if summary["today_is_live"] and summary["today"] is not None else None
         ),
-        help="Cash plus the market value of everything held.",
+        help="What the whole account would be worth if everything were sold "
+             "today: the cash plus the value of what you hold.",
     )
     pnl_pct = summary["pnl_pct"]
     row1[2].metric(
-        "Profit / loss",
+        "Profit or loss",
         _fmt_signed_money(summary["pnl"]),
-        delta=None if pnl_pct is None else f"{pnl_pct:+.1f}% all time",
-        help="What it is worth now, less what you paid in.",
+        delta=None if pnl_pct is None else f"{pnl_pct:+.1f}% since you started",
+        help="What the account is worth now, less the money you paid in. "
+             "Everything that has happened since you started, in one figure.",
     )
 
     row2 = st.columns(3)
     row2[0].metric(
-        "Cash to invest",
+        "Cash not invested",
         _fmt_money(summary["cash"]),
-        help="Settled cash the system can still put to work.",
+        help="Money sitting in the account that is not in any investment yet, "
+             "so the system can still spend it on a new one.",
     )
     row2[1].metric(
-        f"In positions ({summary['positions_count']})",
+        f"Value of what you hold ({summary['positions_count']})",
         _fmt_money(summary["positions_value"]),
-        help="Market value of the open positions.",
+        help="What everything you currently own would sell for at today's "
+             "prices. The number in brackets is how many investments you hold.",
     )
     unreal_pct = summary["unrealized_pct"]
     row2[2].metric(
-        "Open P&L",
+        "Up or down on what you hold",
         _fmt_signed_money(summary["unrealized"]),
-        delta=None if unreal_pct is None else f"{unreal_pct:+.1f}% on cost",
-        help="Profit or loss on positions still open, against what they cost.",
+        delta=None if unreal_pct is None else f"{unreal_pct:+.1f}% on what you paid",
+        help="How much the things you own have gained or lost since they were "
+             "bought. Nothing is settled until they are sold, so this moves "
+             "every day the market is open.",
     )
 
     for line in money_lines(summary):
@@ -848,33 +857,161 @@ def _render_period(funding: pd.DataFrame) -> None:
 
     cols = st.columns(3)
     cols[0].metric(
-        f"Profit / loss ({label.lower()})",
+        f"Made or lost ({label.lower()})",
         _fmt_signed_money(window["pnl"]),
         delta=(None if window["pnl_pct"] is None
                else f"{window['pnl_pct']:+.1f}%"),
-        help="Change in account value over the window, with deposits and "
-             "withdrawals inside it taken out.",
+        help="How much the account gained or lost over this stretch. Money you "
+             "paid in or took out during it is left out, so a deposit does not "
+             "look like a profit.",
     )
     cols[1].metric(
-        "Started at",
+        "Account value at the start",
         _fmt_money(window["opened"]),
-        help="Account value the day before the window opened — what the result "
-             "is measured against.",
+        help="What the account was worth the day before this stretch began. "
+             "The gain or loss beside it is measured from here.",
     )
     cols[2].metric(
-        f"{BENCHMARK} over the same window",
+        MARKET_LABEL,
         "—" if bench is None else f"{bench:+.1f}%",
-        delta=(None if (bench is None or window["pnl_pct"] is None)
-               else f"{window['pnl_pct'] - bench:+.1f} pts"),
-        help="Buying and holding the benchmark instead, over the same dates.",
+        help="What the US stock market as a whole did over the same dates, "
+             "measured by the S&P 500. It is the yardstick: holding it instead "
+             "of picking anything would have returned this.",
     )
 
     points = window["points"]
     if points is not None and len(points) > 1:
-        st.line_chart(points.set_index("date")["equity"], height=180)
+        _render_equity_chart(points)
+        if equity_axis_range(points) is not None:
+            st.caption(
+                "The chart starts near this stretch's lowest value, not at "
+                "zero, so the ups and downs are visible. The figures on the "
+                "left of it are the real amounts."
+            )
+
+    beat = market_comparison(window["pnl_pct"], bench)
+    if beat:
+        st.caption(beat)
 
     for line in period_lines(window, label):
         st.caption(line)
+
+
+def market_comparison(
+    window_pct: Optional[float],
+    market_pct: Optional[float],
+    tolerance: float = 0.1,
+) -> Optional[str]:
+    """
+    "Did I do better than just holding the market?", as a sentence.
+
+    A badge reading "+N pts" answers that only for someone who already knows
+    what it is comparing and in what units. The figures are the same; the
+    sentence says which way round they go.
+
+    Args:
+        window_pct: What the account did over the window, in percent.
+        market_pct: What the benchmark did over the same dates, in percent.
+        tolerance:  Below this gap the two are called a match rather than a win
+                    by a hair, which is all a tenth of a point is.
+
+    Returns:
+        One plain sentence, or None when either figure is missing.
+    """
+    if window_pct is None or market_pct is None:
+        return None
+
+    gap = window_pct - market_pct
+    moved = "rose" if market_pct > 0 else "fell" if market_pct < 0 else "was flat"
+    tail = (f"The market {moved} {abs(market_pct):.1f}% over the same dates."
+            if market_pct else "The market was flat over the same dates.")
+
+    if abs(gap) < tolerance:
+        return f"You matched the market over this stretch. {tail}"
+    direction = "better" if gap > 0 else "worse"
+    return f"You did {abs(gap):.1f}% {direction} than the market. {tail}"
+
+
+def equity_axis_range(
+    points: Optional[pd.DataFrame], pad_fraction: float = 0.06,
+) -> Optional[tuple[float, float]]:
+    """
+    Bottom and top of the equity chart's y-axis.
+
+    An axis anchored at zero squashes a real account's moves into a flat line:
+    a 5% fall across a window is a 5% tilt in a bar that starts at the bottom of
+    the chart. Scaling to the window's own range makes the shape visible. The
+    axis keeps its real money labels so the scale cannot be mistaken for a
+    bigger swing than it was, and the caption says where it starts.
+
+    Args:
+        points:       The window's equity rows, with an "equity" column.
+        pad_fraction: Breathing room above and below, as a share of the range.
+
+    Returns:
+        (bottom, top), or None when there is nothing to scale to.
+    """
+    if points is None or not isinstance(points, pd.DataFrame) or points.empty:
+        return None
+    if "equity" not in points.columns:
+        return None
+
+    values = pd.to_numeric(points["equity"], errors="coerce").dropna()
+    if values.empty:
+        return None
+
+    low, high = float(values.min()), float(values.max())
+    span = high - low
+    # A dead-flat window still needs a band, or the line lands on the axis.
+    pad = span * pad_fraction if span > 0 else max(abs(high) * 0.01, 1.0)
+    return max(0.0, low - pad), high + pad
+
+
+def equity_figure(points: pd.DataFrame):
+    """
+    The window's equity line as a figure, scaled to its own range.
+
+    Built apart from the rendering so the axis can be checked without a
+    Streamlit runtime: the whole point of the chart is the shape it shows, and
+    an axis quietly back at zero would hide it again.
+
+    Args:
+        points: The window's equity rows, with "date" and "equity" columns.
+
+    Returns:
+        A plotly Figure, or None when there is nothing to scale to.
+    """
+    bounds = equity_axis_range(points)
+    if bounds is None:
+        return None
+
+    import plotly.graph_objects as go
+
+    figure = go.Figure(
+        go.Scatter(
+            x=points["date"], y=points["equity"], mode="lines",
+            line={"width": 2},
+            hovertemplate="%{x|%d %b}: $%{y:,.2f}<extra></extra>",
+        )
+    )
+    figure.update_yaxes(range=list(bounds), tickprefix="$", tickformat=",.0f")
+    figure.update_layout(
+        height=200, margin={"l": 0, "r": 0, "t": 10, "b": 0}, showlegend=False,
+    )
+    return figure
+
+
+def _render_equity_chart(points: pd.DataFrame) -> None:
+    """The window's equity line. Falls back to a plain chart, never to nothing."""
+    try:
+        figure = equity_figure(points)
+        if figure is None:  # pragma: no cover — guarded by the caller
+            return
+        st.plotly_chart(figure, use_container_width=True)
+    except Exception:
+        # A charting failure must not take the figures beside it down too. The
+        # scale is lost, not the data: this is a chart, not a number.
+        st.line_chart(points.set_index("date")["equity"], height=180)
 
 
 def period_lines(window: dict, label: str) -> list[str]:

@@ -238,6 +238,30 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   by name, as `storage_module_mismatch()` does for storage: an older client
   still answers `get_account()`, so the page shows live equity while every newer
   read comes back empty.
+- Streamlit Cloud serves new dashboard files against the `src` modules the
+  container already has in memory — confirmed in production, and the cause of
+  the blank "paid in". `dashboard/app.py` therefore calls
+  `data_access.refresh_stale_source()` BEFORE its first `from src…` import and
+  `record_source_versions()` straight after, so a release is picked up without a
+  manual reboot: a loaded module whose file on disk is newer is dropped from
+  `sys.modules` (the whole package, since a dependent still holds the old
+  objects) and both Streamlit caches are cleared. Recording has to happen at
+  import, not on the next rerun, or the stamp is of a file that was already
+  replaced. The reboot message stays as the backstop for what a reload cannot
+  fix, and `_SOURCE_PREFIX` exists so tests can point this at a package of their
+  own — dropping the real `src` mid-suite would take `conftest`'s S3 guard with
+  it.
+- The dashboard is read by someone who does not speak the trade. Labels say what
+  a figure is, not what the industry calls it: "Up or down on what you hold",
+  not "Open P&L"; "The market (S&P 500)", not "SPY"; "You did N% better than the
+  market", not a bare percentage-point badge (`today.market_comparison`). Every
+  metric
+  carries one plain sentence of `help`. `BENCHMARK` stays the ticker — that is
+  what the data is fetched under — and `MARKET_LABEL` is what the reader sees.
+  The equity chart scales to the window's own range (`today.equity_axis_range`),
+  because an axis anchored at zero flattens a real account into a straight line;
+  the axis keeps real money labels and the caption says it does not start at
+  zero.
 - A result "over a period" takes out any deposit or withdrawal dated inside the
   window (`money.flows_between`), or new money reads as profit. Two rules hold
   it together, and breaking either produces a plausible wrong number:

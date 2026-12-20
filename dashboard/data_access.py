@@ -47,6 +47,137 @@ def enable_fresh_reads() -> None:
     os.environ.setdefault(REFRESH_ENV_VAR, "1")
 
 
+# ── Picking up new code without a manual reboot ───────────────────
+#
+# Confirmed on the hosted copy: when Streamlit Cloud takes a new release it
+# re-runs the entry script from disk but keeps every imported module it already
+# has in memory. The dashboard files are the script and its reruns, so they are
+# new; `src` is imported, so it stays old. New pages then ask an old client for
+# reads it does not have, and those figures come back empty while the account
+# value beside them is live — which is exactly what was reported.
+#
+# Rebooting from the Streamlit menu fixes it. Doing that by hand after every
+# release is not a fix, so the process notices and reloads instead: drop the
+# stale `src` modules from sys.modules and let the next import read the files on
+# disk. Dropping beats importlib.reload here — reload keeps the old module
+# object and leaves half-updated state behind, while a dropped module is simply
+# imported afresh. Anything already holding a reference to an old class keeps
+# it, so Streamlit's caches are cleared in the same breath.
+
+# When each loaded src module was last changed on disk, as of the moment this
+# process first looked. A file that is newer than its entry has been released
+# since, and the copy in memory is stale.
+_SOURCE_STAMPS: dict[str, float] = {}
+
+# The package whose staleness is tracked. A constant so the tests can point the
+# machinery at a package of their own: dropping the real src mid-suite would
+# take conftest's S3 guard down with it, and a test that disarms a safety net is
+# worse than no test.
+_SOURCE_PREFIX = "src"
+
+
+def _src_modules() -> dict[str, object]:
+    """The tracked package's modules, as this process currently holds them."""
+    return {
+        name: module for name, module in list(sys.modules.items())
+        if (name == _SOURCE_PREFIX or name.startswith(f"{_SOURCE_PREFIX}."))
+        and module is not None
+    }
+
+
+def _file_stamp(module: object) -> Optional[float]:
+    path = getattr(module, "__file__", None)
+    if not path:
+        return None
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return None
+
+
+def record_source_versions() -> None:
+    """
+    Note when each loaded src module was last changed. Call at startup.
+
+    This is the baseline staleness is measured against, so it must run before a
+    release can land underneath the process.
+    """
+    for name, module in _src_modules().items():
+        stamp = _file_stamp(module)
+        if stamp is not None:
+            _SOURCE_STAMPS.setdefault(name, stamp)
+
+
+def stale_source_modules() -> list[str]:
+    """
+    Loaded src modules whose file on disk is newer than the copy in memory.
+
+    Returns:
+        Module names, sorted. Empty when the process is up to date — including
+        when nothing has been recorded yet, since then there is no evidence
+        either way and guessing would reload for nothing.
+    """
+    stale = []
+    for name, module in _src_modules().items():
+        known = _SOURCE_STAMPS.get(name)
+        stamp = _file_stamp(module)
+        if known is not None and stamp is not None and stamp > known:
+            stale.append(name)
+    return sorted(stale)
+
+
+def reload_source_modules(names: list[str]) -> None:
+    """
+    Drop these modules so the next import reads the current files.
+
+    Their dependents go too: a module that imported a name from a stale module
+    still holds the old object, so leaving it loaded would keep the old code
+    alive through the back door. Dropping all of src is blunt and correct —
+    everything here is imported lazily inside functions, so the next read
+    rebuilds what it needs.
+    """
+    if not names:
+        return
+    for name in list(_src_modules()):
+        sys.modules.pop(name, None)
+        _SOURCE_STAMPS.pop(name, None)
+
+    # Cached values were produced by the old code, and cached resources are
+    # instances of its classes. Both have to go or the reload changes nothing.
+    try:
+        import streamlit as st
+        st.cache_data.clear()
+        st.cache_resource.clear()
+    except Exception as exc:  # pragma: no cover — Streamlit is always present
+        print(f"[dashboard] Could not clear caches after a reload: {exc}")
+
+    record_source_versions()
+
+
+def refresh_stale_source() -> Optional[str]:
+    """
+    Reload any src module a release has superseded. Call once per rerun.
+
+    Returns:
+        A short note naming what was reloaded, for the page to show once, or
+        None when there was nothing to do. Never raises: a failure here must
+        leave the dashboard standing, and the mismatch checks below still catch
+        what it could not fix.
+    """
+    try:
+        stale = stale_source_modules()
+        if not stale:
+            return None
+        reload_source_modules(stale)
+        return (
+            f"Picked up new code for {len(stale)} module"
+            f"{'s' if len(stale) != 1 else ''} without a reboot."
+        )
+    except Exception as exc:
+        print(f"[dashboard] Could not reload updated modules: {exc}")
+        return None
+
+
 def storage_module_mismatch() -> Optional[str]:
     """
     Check that the loaded src.ingestion.storage agrees with this module.

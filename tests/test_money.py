@@ -349,12 +349,15 @@ class TestMoneyLines:
 
         assert any("since 2026-06-10" in line for line in lines)
 
-    def test_it_splits_banked_from_still_riding(self):
+    def test_it_splits_what_is_settled_from_what_still_moves(self):
+        """Said without the trading words: "banked", "riding", "unrealised"."""
         from dashboard.views.today import money_lines
 
         lines = " ".join(money_lines(self._summary()))
 
-        assert "banked" in lines and "open positions" in lines
+        assert "settled" in lines and "still hold" in lines
+        for jargon in ("banked", "riding", "unrealis", "unrealiz", "P&L"):
+            assert jargon not in lines
 
     def test_a_read_that_failed_is_reported_as_an_error_not_a_caption(self):
         """
@@ -387,20 +390,22 @@ class TestMoneyLines:
 
         assert "Markets are closed" not in lines
 
-    def test_it_states_the_benchmark_and_the_gap(self):
+    def test_it_says_how_the_account_did_against_the_market(self):
+        """Not "SPY", not "pts" — a sentence a first-time reader can act on."""
         from dashboard.views.today import money_lines
 
         lines = " ".join(money_lines(self._summary(benchmark_pct=8.0)))
 
-        assert "SPY" in lines
-        assert "ahead of" in lines
+        assert "better than the market" in lines
+        assert "S&P 500" in lines or "the market" in lines
+        assert "SPY" not in lines and " pts" not in lines
 
-    def test_being_behind_the_benchmark_is_said_plainly(self):
+    def test_being_behind_the_market_is_said_plainly(self):
         from dashboard.views.today import money_lines
 
         lines = " ".join(money_lines(self._summary(benchmark_pct=40.0)))
 
-        assert "behind" in lines
+        assert "worse than the market" in lines
 
     def test_the_checks_are_passed_through(self):
         from dashboard.views.today import money_lines
@@ -1493,3 +1498,244 @@ class TestTheFailureIsReportedNotPapredOver:
         import dashboard.views.today as today
 
         assert not hasattr(today, "_ESTIMATE_SUFFIX")
+
+
+# ── 12. Picking up new code, and saying things in plain words ─────
+#
+# The hosted dashboard confirmed the cause of the blank "paid in": the container
+# kept the src modules it already had in memory while serving the new dashboard
+# files, so new pages asked an old client for reads it did not have. A reboot
+# from the Streamlit menu cleared it. These pin the process noticing for itself,
+# and the wording pass that went with it.
+
+
+class TestPickingUpNewCode:
+
+    def _fake_package(self, monkeypatch, tmp_path, names=("alpha", "beta")):
+        """A throwaway package standing in for src, with files on disk."""
+        import types
+
+        import dashboard.data_access as data_access
+
+        monkeypatch.setattr(data_access, "_SOURCE_PREFIX", "stockai_fake_src")
+        monkeypatch.setattr(data_access, "_SOURCE_STAMPS", {})
+
+        made = {}
+        for name in names:
+            path = tmp_path / f"{name}.py"
+            path.write_text("# first release\n")
+            module = types.ModuleType(f"stockai_fake_src.{name}")
+            module.__file__ = str(path)
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+            made[module.__name__] = path
+        return data_access, made
+
+    def test_nothing_is_reloaded_before_a_baseline_exists(
+        self, monkeypatch, tmp_path,
+    ):
+        """With nothing recorded there is no evidence, and guessing reloads for
+        nothing — which would clear the caches on every single rerun."""
+        data_access, _ = self._fake_package(monkeypatch, tmp_path)
+
+        assert data_access.stale_source_modules() == []
+
+    def test_an_unchanged_module_is_not_stale(self, monkeypatch, tmp_path):
+        data_access, _ = self._fake_package(monkeypatch, tmp_path)
+
+        data_access.record_source_versions()
+
+        assert data_access.stale_source_modules() == []
+
+    def test_a_released_file_is_seen_as_stale(self, monkeypatch, tmp_path):
+        import os
+
+        data_access, made = self._fake_package(monkeypatch, tmp_path)
+        data_access.record_source_versions()
+
+        path = made["stockai_fake_src.alpha"]
+        path.write_text("# second release\n")
+        stamp = path.stat().st_mtime + 10  # a release lands a moment later
+        os.utime(path, (stamp, stamp))
+
+        assert data_access.stale_source_modules() == ["stockai_fake_src.alpha"]
+
+    def test_a_reload_drops_the_whole_package_not_just_the_changed_file(
+        self, monkeypatch, tmp_path,
+    ):
+        """
+        A module that imported a name from a stale one still holds the old
+        object, so leaving it loaded keeps the old code alive.
+        """
+        data_access, _ = self._fake_package(monkeypatch, tmp_path)
+        data_access.record_source_versions()
+
+        data_access.reload_source_modules(["stockai_fake_src.alpha"])
+
+        assert "stockai_fake_src.alpha" not in sys.modules
+        assert "stockai_fake_src.beta" not in sys.modules
+
+    def test_a_reload_clears_the_caches_it_invalidates(
+        self, monkeypatch, tmp_path,
+    ):
+        """Cached values came from the old code; cached resources are its
+        instances. Either one surviving makes the reload pointless."""
+        cleared = []
+        data_access, _ = self._fake_package(monkeypatch, tmp_path)
+        data_access.record_source_versions()
+
+        import streamlit as st
+
+        monkeypatch.setattr(st.cache_data, "clear",
+                            lambda *a, **k: cleared.append("data"))
+        monkeypatch.setattr(st.cache_resource, "clear",
+                            lambda *a, **k: cleared.append("resource"))
+
+        data_access.reload_source_modules(["stockai_fake_src.alpha"])
+
+        assert cleared == ["data", "resource"]
+
+    def test_refresh_reports_what_it_reloaded(self, monkeypatch, tmp_path):
+        import os
+
+        data_access, made = self._fake_package(monkeypatch, tmp_path)
+        data_access.record_source_versions()
+        path = made["stockai_fake_src.beta"]
+        stamp = path.stat().st_mtime + 10
+        os.utime(path, (stamp, stamp))
+
+        note = data_access.refresh_stale_source()
+
+        assert note and "without a reboot" in note
+
+    def test_refresh_says_nothing_when_there_is_nothing_to_do(
+        self, monkeypatch, tmp_path,
+    ):
+        data_access, _ = self._fake_package(monkeypatch, tmp_path)
+        data_access.record_source_versions()
+
+        assert data_access.refresh_stale_source() is None
+
+    def test_a_failed_reload_leaves_the_dashboard_standing(self, monkeypatch):
+        """The reboot message is the backstop; a crash here is not acceptable."""
+        import dashboard.data_access as data_access
+
+        monkeypatch.setattr(data_access, "stale_source_modules",
+                            lambda: (_ for _ in ()).throw(RuntimeError("no")))
+
+        assert data_access.refresh_stale_source() is None
+
+    def test_the_stale_client_message_is_still_there_as_a_backstop(self):
+        """When a reload cannot fix it, the page must still say what to do."""
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.data_access import broker_module_mismatch
+
+        original = alpaca_module.AlpacaClient
+        try:
+            class _Old:
+                def get_account(self): ...
+
+            alpaca_module.AlpacaClient = _Old
+            message = broker_module_mismatch()
+        finally:
+            alpaca_module.AlpacaClient = original
+
+        assert message and "Reboot the app" in message
+
+
+class TestTheChartShowsTheShapeOfTheWindow:
+
+    def _points(self, *values):
+        return pd.DataFrame({
+            "date": pd.date_range("2026-12-01", periods=len(values)),
+            "equity": list(values),
+        })
+
+    def test_the_axis_is_scaled_to_the_window_not_to_zero(self):
+        """
+        Anchored at zero, a real account's moves are a flat line: the whole
+        range sits in the top few percent of the chart.
+        """
+        from dashboard.views.today import equity_axis_range
+
+        bottom, top = equity_axis_range(self._points(1000.0, 1060.0, 980.0))
+
+        assert bottom > 900.0, "an axis at zero is what made the line flat"
+        assert bottom < 980.0 and top > 1060.0, "the line must fit inside"
+
+    def test_a_flat_window_still_gets_a_band(self):
+        from dashboard.views.today import equity_axis_range
+
+        bottom, top = equity_axis_range(self._points(1000.0, 1000.0))
+
+        assert bottom < 1000.0 < top, "a flat line must not sit on the axis"
+
+    def test_the_axis_never_goes_negative(self):
+        from dashboard.views.today import equity_axis_range
+
+        bottom, _top = equity_axis_range(self._points(0.5, 1.0))
+
+        assert bottom >= 0.0
+
+    def test_no_points_means_no_axis(self):
+        from dashboard.views.today import equity_axis_range
+
+        assert equity_axis_range(None) is None
+        assert equity_axis_range(pd.DataFrame()) is None
+        assert equity_axis_range(pd.DataFrame({"equity": [None]})) is None
+
+    def test_the_figure_carries_the_scaled_axis(self):
+        """The axis is the fix; a figure built without it is the old bug back."""
+        from dashboard.views.today import equity_figure
+
+        points = pd.DataFrame({
+            "date": pd.date_range("2026-12-01", periods=3),
+            "equity": [1000.0, 1060.0, 980.0],
+        })
+
+        figure = equity_figure(points)
+        low, high = figure.layout.yaxis.range
+
+        assert low > 900.0 and high > 1060.0
+        assert figure.layout.yaxis.tickprefix == "$", "labels stay real money"
+
+    def test_no_figure_without_points(self):
+        from dashboard.views.today import equity_figure
+
+        assert equity_figure(pd.DataFrame()) is None
+
+
+class TestTheMarketComparisonReadsAsEnglish:
+
+    def test_doing_better_is_said_as_a_sentence(self):
+        from dashboard.views.today import market_comparison
+
+        said = market_comparison(-8.0, -12.5)
+
+        assert "4.5% better than the market" in said
+        assert "fell 12.5%" in said
+        assert "pts" not in said and "SPY" not in said
+
+    def test_doing_worse_is_said_as_a_sentence(self):
+        from dashboard.views.today import market_comparison
+
+        said = market_comparison(5.0, 9.0)
+
+        assert "4.0% worse than the market" in said
+        assert "rose 9.0%" in said
+
+    def test_a_hair_apart_is_a_match_not_a_win(self):
+        from dashboard.views.today import market_comparison
+
+        assert "matched the market" in market_comparison(7.02, 7.0)
+
+    def test_a_missing_figure_says_nothing(self):
+        from dashboard.views.today import market_comparison
+
+        assert market_comparison(None, -12.5) is None
+        assert market_comparison(-8.0, None) is None
+
+    def test_the_label_names_the_market_not_the_ticker(self):
+        from dashboard.views.today import BENCHMARK, MARKET_LABEL
+
+        assert BENCHMARK == "SPY", "the data is still fetched under the ticker"
+        assert "S&P 500" in MARKET_LABEL and "SPY" not in MARKET_LABEL
