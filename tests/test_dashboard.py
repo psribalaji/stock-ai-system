@@ -217,3 +217,101 @@ class TestMarketBadge:
     def test_badge_helper_still_uses_datetime_now(self):
         src = _source("app.py")
         assert "datetime.now(et)" in src
+
+
+# ── 4. Fresh data from S3 ─────────────────────────────────────────
+#
+# The dashboard runs on Streamlit Cloud and the bot writes on the server. These
+# pin the sidebar's "when did the bot last write" indicator and the reader-mode
+# switch. No S3 client is built: last_bot_write is driven through a stub.
+
+
+class TestReaderMode:
+
+    def test_enable_fresh_reads_sets_the_process_flag(self):
+        from dashboard.data_access import enable_fresh_reads
+        from src.ingestion.storage import _REFRESH_ENV_VAR, _env_refresh_reads
+
+        with patch.dict("os.environ", {k: v for k, v in __import__("os").environ.items()
+                                       if k != _REFRESH_ENV_VAR}, clear=True):
+            enable_fresh_reads()
+            assert _env_refresh_reads() is True
+
+    def test_refresh_button_drops_the_recorded_checks(self):
+        """Otherwise Refresh would wait out the 60-second window."""
+        from dashboard.data_access import drop_cached_checks
+        import src.ingestion.storage as storage
+
+        storage._REMOTE_CHECKS["market-data/signals/x.parquet"] = {
+            "checked_at": 1.0, "etag": "abc"}
+        drop_cached_checks()
+        assert storage._REMOTE_CHECKS == {}
+
+    def test_the_app_turns_reader_mode_on(self):
+        src = _source("app.py")
+        assert "enable_fresh_reads()" in src
+        assert "drop_cached_checks()" in src
+
+    def test_stop_state_is_read_from_s3_not_local_disk(self):
+        """Both pages that show stops go through the S3-backed helper."""
+        for relative in ("app.py", "views/stops_tp.py"):
+            src = _source(relative)
+            assert "load_stop_state" in src or "_stop_state" in src, relative
+        assert "OrderExecutor(dry_run=True)" not in _source("views/stops_tp.py")
+
+
+def _utc(hours_ago: float):
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+
+
+class TestFreshnessIndicator:
+
+    def test_recent_write_during_market_hours_is_ok(self):
+        from dashboard.data_access import freshness
+
+        state = freshness(_utc(0.25), market_open=True)
+        assert state["level"] == "ok"
+        assert "15 min" in state["text"]
+
+    def test_old_write_during_market_hours_warns(self):
+        """Four missed signal runs — the bot is not writing."""
+        from dashboard.data_access import freshness
+
+        state = freshness(_utc(3), market_open=True)
+        assert state["level"] == "stale"
+        assert "⚠️" in state["text"]
+        assert "service is running" in state["help"]
+
+    def test_old_write_outside_market_hours_is_normal(self):
+        """Overnight and at weekends the bot is meant to be quiet."""
+        from dashboard.data_access import freshness
+
+        assert freshness(_utc(14), market_open=False)["level"] == "ok"
+
+    def test_unknown_when_s3_cannot_be_reached(self):
+        from dashboard.data_access import freshness
+
+        state = freshness(None, market_open=True)
+        assert state["level"] == "unknown"
+        assert "unknown" in state["text"].lower()
+
+    def test_naive_timestamp_is_treated_as_utc(self):
+        from datetime import datetime, timedelta, timezone
+        from dashboard.data_access import freshness
+
+        naive = (datetime.now(timezone.utc) - timedelta(minutes=5)).replace(tzinfo=None)
+        assert freshness(naive, market_open=True)["level"] == "ok"
+
+    @pytest.mark.parametrize("hours, expected", [
+        (0.01, "s"), (0.5, "min"), (5, "h"), (72, "d"),
+    ])
+    def test_age_is_short_enough_for_a_sidebar(self, hours, expected):
+        from dashboard.data_access import freshness
+
+        text = freshness(_utc(hours), market_open=False)["text"]
+        assert text.endswith("old") and expected in text
+
+    def test_the_sidebar_shows_it(self):
+        src = _source("app.py")
+        assert "freshness(" in src and "last_bot_write" in src

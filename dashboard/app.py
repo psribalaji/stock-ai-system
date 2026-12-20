@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 import streamlit as st
@@ -41,8 +42,19 @@ try:
 except ImportError:
     pass  # graceful fallback if package not installed
 
+from dashboard.data_access import (
+    drop_cached_checks,
+    enable_fresh_reads,
+    freshness,
+    last_bot_write,
+    load_stop_state,
+)
 from dashboard.permissions import actions_allowed, mode_label, render_readonly_banner
 from src.config import get_config, reload_config
+
+# Reader mode: every ParquetStore built in this process re-checks S3 before a
+# read, so a long-lived container stops serving the first snapshot it fetched.
+enable_fresh_reads()
 from src.live.live_trader import LiveTrader
 from src.ingestion.storage import ParquetStore
 from src.monitoring.model_monitor import ModelMonitor, DriftReport
@@ -53,7 +65,19 @@ from src.monitoring.model_monitor import ModelMonitor, DriftReport
 @st.cache_resource
 def _get_store() -> ParquetStore:
     cfg = get_config()
-    return ParquetStore(cfg.data.storage_path)
+    return ParquetStore(cfg.data.storage_path, refresh_reads=True)
+
+
+@st.cache_data(ttl=60)
+def _bot_data_age() -> Optional[datetime]:
+    """Newest write the bot has made to S3. Cached so the sidebar costs one list call."""
+    return last_bot_write()
+
+
+@st.cache_data(ttl=60)
+def _stop_state() -> tuple[dict, dict]:
+    """Trailing stops and take-profits as the bot last wrote them to S3."""
+    return load_stop_state()
 
 
 @st.cache_resource
@@ -158,6 +182,15 @@ def _sidebar() -> str:
     if _readonly_label:
         st.sidebar.warning(_readonly_label)
 
+    # When did the bot last write anything? The dashboard reads S3, so an old
+    # timestamp here means the bot is quiet, not that the page is broken.
+    _fresh = freshness(_bot_data_age(), _is_market_open())
+    if _fresh["level"] == "stale":
+        st.sidebar.error(_fresh["text"])
+        st.sidebar.caption(_fresh["help"])
+    else:
+        st.sidebar.caption(_fresh["text"], help=_fresh["help"])
+
     # Account snapshot
     try:
         from src.ingestion.alpaca_client import AlpacaClient
@@ -209,7 +242,10 @@ def _sidebar() -> str:
 
     st.sidebar.divider()
     if st.sidebar.button("🔄 Refresh", use_container_width=True):
+        # Clear Streamlit's caches AND the recorded S3 freshness checks, so the
+        # next read goes back to S3 instead of waiting out the 60-second window.
         st.cache_data.clear()
+        drop_cached_checks()
         st.rerun()
 
     return st.session_state["page"]
@@ -509,12 +545,13 @@ def page_portfolio() -> None:
                 c4.metric("P&L", pnl_str,
                           help="Unrealized profit/loss on this position")
 
-                # Show trailing stop / take-profit if available
+                # Show trailing stop / take-profit if available. Read from the
+                # bot's S3 state, not from local disk — this process never wrote
+                # those files, so locally there is nothing to find.
                 try:
-                    from src.execution.order_executor import OrderExecutor
-                    executor = OrderExecutor(dry_run=True)
-                    ts = executor.get_trailing_stop(ticker)
-                    tp = executor.get_take_profit(ticker)
+                    _trailing, _tps = _stop_state()
+                    ts = _trailing.get(ticker)
+                    tp = _tps.get(ticker)
                     s1, s2, s3 = st.columns(3)
                     if ts:
                         s1.metric("Trailing Stop", f"${ts['stop_price']:,.2f}",

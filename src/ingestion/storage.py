@@ -7,11 +7,46 @@ and cost a fraction of RDS.
 from __future__ import annotations
 import io
 import os
+import time
 from pathlib import Path
-from datetime import date, datetime
-from typing import Optional
+from datetime import date, datetime, timezone
+from typing import Iterable, Optional
 import pandas as pd
 from loguru import logger
+
+
+# ── Freshness of reads ────────────────────────────────────────────
+#
+# A reader (the dashboard) and a writer (the bot) run on different machines and
+# share the S3 objects. The reader's container keeps its own local copies, and
+# the old rule — download only what is missing locally — meant that today's
+# signals file, this month's audit file and the watchlist went stale for the
+# life of that container: fetched once, never looked at again.
+#
+# refresh_reads=True makes a store re-check S3 before a read, at most once per
+# _REFRESH_TTL_S per object, and replace the local copy only when the remote one
+# is genuinely newer. The check is a HEAD (ETag + LastModified), not a download.
+# Default False, so the bot's own reads are unchanged: it is the writer, and its
+# local copy is the newest there is.
+_REFRESH_TTL_S = 60.0
+
+# key → {"checked_at": monotonic seconds, "etag": str}. Module level so it is
+# shared by every store in the process; Streamlit rebuilds these objects freely.
+_REMOTE_CHECKS: dict[str, dict] = {}
+
+
+def invalidate_refresh_cache() -> None:
+    """Forget every recorded S3 check, so the next read re-checks immediately."""
+    _REMOTE_CHECKS.clear()
+
+
+_REFRESH_ENV_VAR = "STOCKAI_S3_REFRESH_READS"
+_ON_VALUES = {"1", "on", "true", "yes"}
+
+
+def _env_refresh_reads() -> bool:
+    """Process-wide default for refresh_reads, set by the dashboard at startup."""
+    return os.environ.get(_REFRESH_ENV_VAR, "").strip().lower() in _ON_VALUES
 
 
 class ParquetStore:
@@ -30,7 +65,12 @@ class ParquetStore:
         audit/     YYYY-MM.parquet      — Trade audit log
     """
 
-    def __init__(self, base_path: str = "./data", sync_to_s3: bool | None = None):
+    def __init__(
+        self,
+        base_path: str = "./data",
+        sync_to_s3: bool | None = None,
+        refresh_reads: bool | None = None,
+    ):
         self.base = Path(base_path)
         self._init_dirs()
 
@@ -41,6 +81,10 @@ class ParquetStore:
         self._bucket      = cfg.s3_bucket_effective   # live bucket when mode=live
         self._prefix      = cfg.data.s3_prefix.rstrip("/")
         self._s3 = None  # lazy — created on first use
+        # Readers (the dashboard) re-check S3 before a read; the writer does not.
+        self._refresh_reads = (
+            _env_refresh_reads() if refresh_reads is None else bool(refresh_reads)
+        )
 
     def _init_dirs(self) -> None:
         for subdir in ["raw", "signals", "news", "audit", "discovery"]:
@@ -109,9 +153,23 @@ class ParquetStore:
             except Exception:
                 pass
 
-    def _s3_download(self, local_path: Path) -> None:
-        """Download a single file from S3 if missing locally."""
-        if not self._sync or local_path.exists():
+    def _s3_download(self, local_path: Path, refresh: bool | None = None) -> None:
+        """
+        Download a single file from S3 if missing locally.
+
+        Args:
+            local_path: File to fetch.
+            refresh:    Also re-check an existing local file against S3 and
+                        replace it when the remote copy is newer. Defaults to
+                        the store's refresh_reads setting.
+        """
+        if not self._sync:
+            return
+        if refresh is None:
+            refresh = self._refresh_reads
+        if local_path.exists():
+            if refresh:
+                self.s3_refresh(local_path)
             return
         try:
             key = self._s3_key(local_path)
@@ -120,6 +178,102 @@ class ParquetStore:
             logger.debug(f"[S3] Downloaded ← s3://{self._bucket}/{key}")
         except Exception as e:
             logger.debug(f"[S3] Not found in S3 or download failed for {local_path.name}: {e}")
+
+    def s3_refresh(
+        self,
+        local_path: Path,
+        max_age_s: float | None = None,
+        force: bool = False,
+    ) -> bool:
+        """
+        Re-check one object in S3 and replace the local copy if it is older.
+
+        Cheap by design: a HEAD at most once per max_age_s per object, and a
+        download only when the ETag has changed AND the remote object is newer
+        than the local file. That last condition matters on the writer's own
+        machine — a local file it just wrote must never be replaced by an older
+        remote copy.
+
+        Args:
+            local_path: Local path whose S3 key should be checked.
+            max_age_s:  How long a previous check stays good. Default 60s.
+            force:      Ignore the recorded check and HEAD again.
+
+        Returns:
+            True if the local file was replaced from S3.
+        """
+        if not self._sync:
+            return False
+
+        key = self._s3_key(local_path)
+        ttl = _REFRESH_TTL_S if max_age_s is None else max_age_s
+        now = time.monotonic()
+        seen = _REMOTE_CHECKS.get(key)
+
+        if (
+            not force
+            and seen is not None
+            and (now - seen["checked_at"]) < ttl
+            and local_path.exists()
+        ):
+            return False
+
+        try:
+            head = self._get_s3().head_object(Bucket=self._bucket, Key=key)
+        except Exception as e:
+            if not self._is_missing_key_error(e):
+                logger.debug(f"[S3] Freshness check failed for {key}: {e}")
+            _REMOTE_CHECKS[key] = {"checked_at": now, "etag": (seen or {}).get("etag", "")}
+            return False
+
+        etag = str(head.get("ETag", "")).strip('"')
+        remote_mtime = head.get("LastModified")
+        _REMOTE_CHECKS[key] = {"checked_at": now, "etag": etag}
+
+        if local_path.exists():
+            if seen is not None and seen.get("etag") == etag:
+                return False  # unchanged since the last look
+            if remote_mtime is not None:
+                local_mtime = datetime.fromtimestamp(
+                    local_path.stat().st_mtime, tz=timezone.utc
+                )
+                if local_mtime >= remote_mtime:
+                    # Local copy is the newer one — this process wrote it.
+                    return False
+
+        try:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            self._get_s3().download_file(self._bucket, key, str(local_path))
+            logger.debug(f"[S3] Refreshed ← s3://{self._bucket}/{key}")
+            return True
+        except Exception as e:
+            logger.warning(f"[S3] Refresh download failed for {key}: {e}")
+            return False
+
+    def s3_latest_modified(self, subdirs: Iterable[str]) -> Optional[datetime]:
+        """
+        Newest LastModified across the given S3 subdirectories.
+
+        Used by the dashboard to say when the bot last wrote anything. Returns
+        None when S3 sync is off, nothing is there, or S3 cannot be reached —
+        the caller shows "unknown" rather than a wrong time.
+        """
+        if not self._sync:
+            return None
+        newest: Optional[datetime] = None
+        try:
+            paginator = self._get_s3().get_paginator("list_objects_v2")
+            for subdir in subdirs:
+                prefix = f"{self._prefix}/{subdir}/"
+                for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+                    for obj in page.get("Contents", []):
+                        ts = obj.get("LastModified")
+                        if ts is not None and (newest is None or ts > newest):
+                            newest = ts
+        except Exception as e:
+            logger.debug(f"[S3] Could not list for freshness: {e}")
+            return newest
+        return newest
 
     def s3_read_parquet(self, local_path: Path) -> tuple[pd.DataFrame, str]:
         """
@@ -179,12 +333,34 @@ class ParquetStore:
             exc.__class__.__name__ in {"NoSuchKey", "ClientError404"}
         )
 
-    def _s3_sync_dir(self, subdir: str) -> None:
-        """Download any files in an S3 prefix that are missing locally."""
+    def _s3_sync_dir(self, subdir: str, refresh: bool | None = None) -> None:
+        """
+        Download files in an S3 prefix that are missing locally.
+
+        With refresh on (a reader), also replace local files whose remote copy
+        has changed since the last look — otherwise today's signals file and this
+        month's audit file are fetched once and never looked at again. The
+        listing itself is throttled to one call per _REFRESH_TTL_S per prefix.
+
+        Args:
+            subdir:  Subdirectory under the storage root, e.g. "signals".
+            refresh: Re-check files that already exist locally. Defaults to the
+                     store's refresh_reads setting.
+        """
         if not self._sync:
             return
+        if refresh is None:
+            refresh = self._refresh_reads
+
+        s3_prefix = f"{self._prefix}/{subdir}/"
+        if refresh:
+            now = time.monotonic()
+            seen = _REMOTE_CHECKS.get(s3_prefix)
+            if seen is not None and (now - seen["checked_at"]) < _REFRESH_TTL_S:
+                return
+            _REMOTE_CHECKS[s3_prefix] = {"checked_at": now, "etag": ""}
+
         try:
-            s3_prefix = f"{self._prefix}/{subdir}/"
             paginator = self._get_s3().get_paginator("list_objects_v2")
             for page in paginator.paginate(Bucket=self._bucket, Prefix=s3_prefix):
                 for obj in page.get("Contents", []):
@@ -196,9 +372,39 @@ class ParquetStore:
                     if not local_path.exists():
                         local_path.parent.mkdir(parents=True, exist_ok=True)
                         self._get_s3().download_file(self._bucket, key, str(local_path))
+                        _REMOTE_CHECKS[key] = {
+                            "checked_at": time.monotonic(),
+                            "etag": str(obj.get("ETag", "")).strip('"'),
+                        }
                         logger.debug(f"[S3] Downloaded ← s3://{self._bucket}/{key}")
+                    elif refresh and self._remote_is_newer(local_path, obj):
+                        self._get_s3().download_file(self._bucket, key, str(local_path))
+                        _REMOTE_CHECKS[key] = {
+                            "checked_at": time.monotonic(),
+                            "etag": str(obj.get("ETag", "")).strip('"'),
+                        }
+                        logger.debug(f"[S3] Refreshed ← s3://{self._bucket}/{key}")
         except Exception as e:
             logger.debug(f"[S3] Dir sync failed for {subdir}: {e}")
+
+    @staticmethod
+    def _remote_is_newer(local_path: Path, obj: dict) -> bool:
+        """True when a listed S3 object has changed and is newer than the local file."""
+        key = obj.get("Key", "")
+        etag = str(obj.get("ETag", "")).strip('"')
+        seen = _REMOTE_CHECKS.get(key)
+        if seen is not None and seen.get("etag") == etag:
+            return False
+        remote_mtime = obj.get("LastModified")
+        if remote_mtime is None:
+            return False
+        try:
+            local_mtime = datetime.fromtimestamp(
+                local_path.stat().st_mtime, tz=timezone.utc
+            )
+        except OSError:
+            return True
+        return remote_mtime > local_mtime
 
     # ── OHLCV ────────────────────────────────────────────────────
 
