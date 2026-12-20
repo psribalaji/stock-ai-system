@@ -14,7 +14,7 @@ Run with:
 from __future__ import annotations
 
 import math
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -41,6 +41,7 @@ try:
 except ImportError:
     pass  # graceful fallback if package not installed
 
+from dashboard.permissions import actions_allowed, mode_label, render_readonly_banner
 from src.config import get_config, reload_config
 from src.live.live_trader import LiveTrader
 from src.ingestion.storage import ParquetStore
@@ -89,7 +90,13 @@ def _direction_color(direction: str) -> str:
 
 
 def _is_market_open() -> bool:
-    """Return True if US stock market is currently open (ET timezone)."""
+    """
+    Return True if US stock market is currently open (ET timezone).
+
+    `datetime` must stay imported at module level: this used to raise NameError
+    on every call, which the except swallowed, so the badge always read
+    "Market Closed".
+    """
     try:
         from zoneinfo import ZoneInfo
         et  = ZoneInfo("America/New_York")
@@ -145,6 +152,11 @@ def _sidebar() -> str:
         st.sidebar.success("🟢 Market Open")
     else:
         st.sidebar.info("⚫ Market Closed")
+
+    # Read-only badge — this copy cannot place orders or change settings
+    _readonly_label = mode_label()
+    if _readonly_label:
+        st.sidebar.warning(_readonly_label)
 
     # Account snapshot
     try:
@@ -318,10 +330,12 @@ def page_signals() -> None:
                 st.info(f"💡 {llm_summary}")
 
             if approved:
+                # effective_risk, not risk: in live mode the gate the signal
+                # actually had to clear is live_risk.min_confidence.
                 st.success(
                     f"**Why approved:** {strategy} detected a **{direction}** pattern "
                     f"({pattern}). Confidence {confidence:.0%} exceeded the "
-                    f"{get_config().risk.min_confidence:.0%} threshold."
+                    f"{get_config().effective_risk.min_confidence:.0%} threshold."
                 )
             else:
                 if block_reason:
@@ -970,6 +984,8 @@ def page_live_trading() -> None:
 
     if is_live:
         st.info("Already in live mode.")
+    elif not actions_allowed():
+        render_readonly_banner("Going live")
     else:
         st.markdown(
             "> **Warning:** Going live submits real orders with real money.  \n"
@@ -1004,6 +1020,16 @@ def page_live_trading() -> None:
         "> Use only in emergencies."
     )
 
+    if not actions_allowed():
+        render_readonly_banner("The kill switch")
+        st.caption(
+            "To close positions from a read-only copy, use the Alpaca dashboard "
+            "or run the kill switch on the server."
+        )
+        st.divider()
+        _render_config_snapshot(cfg)
+        return
+
     if "kill_switch_confirm" not in st.session_state:
         st.session_state["kill_switch_confirm"] = False
 
@@ -1030,8 +1056,16 @@ def page_live_trading() -> None:
 
     st.divider()
 
-    # ── Config snapshot ───────────────────────────────────────────
+    _render_config_snapshot(cfg)
+
+
+def _render_config_snapshot(cfg) -> None:
+    """The risk settings actually in force — live_risk in live mode."""
     st.subheader("Current Config")
+    st.caption(
+        f"Risk limits in force: `{'live_risk' if cfg.is_live else 'risk'}` "
+        f"({'live' if cfg.is_live else 'paper'} mode)."
+    )
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Mode",            cfg.trading.mode.upper())
     col2.metric("Max position",    f"{cfg.effective_risk.max_position_pct:.0%}")

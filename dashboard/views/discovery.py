@@ -15,6 +15,8 @@ _ROOT = Path(__file__).parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from dashboard.permissions import actions_allowed, render_readonly_banner
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _explain_signal(ticker: str) -> dict:
@@ -350,25 +352,33 @@ def render_discovery_page() -> None:
         st.dataframe(display_df.reset_index(drop=True), use_container_width=True)
 
         # Approve / Ignore buttons per ticker
-        st.caption("Approve or ignore each candidate:")
+        _can_act = actions_allowed()
+        if _can_act:
+            st.caption("Approve or ignore each candidate:")
+        else:
+            render_readonly_banner("Approving or ignoring candidates", compact=True)
         for _, row in candidates_df.iterrows():
             ticker = row["ticker"]
             sig    = signal_map.get(ticker, "—")
-            col_ticker, col_approve, col_ignore = st.columns([2, 1, 1])
+            if _can_act:
+                col_ticker, col_approve, col_ignore = st.columns([2, 1, 1])
+            else:
+                col_ticker = st.container()
             with col_ticker:
                 spike    = row.get("mention_spike", 0)
                 sig_icon = _SIGNAL_ICON.get(sig, "—")
                 st.write(f"**{ticker}** {sig_icon} — {row.get('company_name', '')} ({spike:.1f}x spike)")
-            with col_approve:
-                if st.button("Approve", key=f"approve_{ticker}"):
-                    manager.approve(ticker)
-                    st.toast(f"{ticker} approved for trading universe!", icon="✅")
-                    st.rerun()
-            with col_ignore:
-                if st.button("Ignore", key=f"ignore_{ticker}"):
-                    manager.ignore(ticker)
-                    st.toast(f"{ticker} ignored.", icon="🚫")
-                    st.rerun()
+            if _can_act:
+                with col_approve:
+                    if st.button("Approve", key=f"approve_{ticker}"):
+                        manager.approve(ticker)
+                        st.toast(f"{ticker} approved for trading universe!", icon="✅")
+                        st.rerun()
+                with col_ignore:
+                    if st.button("Ignore", key=f"ignore_{ticker}"):
+                        manager.ignore(ticker)
+                        st.toast(f"{ticker} ignored.", icon="🚫")
+                        st.rerun()
 
             # ── Explain section ───────────────────────────────────────
             with st.expander(f"🔍 Explain {ticker} signal", expanded=False):
@@ -413,17 +423,20 @@ def render_discovery_page() -> None:
         st.dataframe(approved_display.reset_index(drop=True), use_container_width=True)
 
         # Remove (set to IGNORED) button per approved ticker
-        st.caption("Remove ticker from approved universe:")
-        for _, row in approved_df.iterrows():
-            ticker = row["ticker"]
-            col_t, col_remove = st.columns([3, 1])
-            with col_t:
-                st.write(f"**{ticker}** — {row.get('company_name', '')}")
-            with col_remove:
-                if st.button("Remove", key=f"remove_{ticker}"):
-                    manager.ignore(ticker)
-                    st.toast(f"{ticker} removed from approved universe.")
-                    st.rerun()
+        if not actions_allowed():
+            render_readonly_banner("Removing an approved ticker", compact=True)
+        else:
+            st.caption("Remove ticker from approved universe:")
+            for _, row in approved_df.iterrows():
+                ticker = row["ticker"]
+                col_t, col_remove = st.columns([3, 1])
+                with col_t:
+                    st.write(f"**{ticker}** — {row.get('company_name', '')}")
+                with col_remove:
+                    if st.button("Remove", key=f"remove_{ticker}"):
+                        manager.ignore(ticker)
+                        st.toast(f"{ticker} removed from approved universe.")
+                        st.rerun()
 
     st.divider()
 
@@ -465,7 +478,11 @@ def render_discovery_page() -> None:
     st.subheader("Scan Controls")
     st.caption("Manually trigger a discovery scan to find new trending tickers.")
 
-    if st.button("Run Scan Now", type="primary"):
+    # A scan writes the watchlist and, with auto-approval on, can add a ticker
+    # to the trading universe on its own — so it is an action, not a view.
+    if not actions_allowed():
+        render_readonly_banner("Running a scan", compact=True)
+    elif st.button("Run Scan Now", type="primary"):
         from src.discovery.trend_scanner import TrendScanner
         from src.discovery.stock_screener import StockScreener
 

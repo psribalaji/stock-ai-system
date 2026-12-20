@@ -14,17 +14,46 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 
+def risk_settings(cfg) -> dict:
+    """
+    The stop and take-profit settings actually in force.
+
+    Reads cfg.effective_risk, not cfg.risk: in live mode the executor arms stops
+    from live_risk, so showing the paper numbers here told you the wrong stop
+    distance on the only page meant to answer that question.
+
+    Args:
+        cfg: Loaded config object.
+
+    Returns:
+        Dict with the formatted values and the config section they came from.
+    """
+    risk = cfg.effective_risk
+    return {
+        "section": "live_risk" if cfg.is_live else "risk",
+        "mode": "live" if cfg.is_live else "paper",
+        "stop_loss_pct": risk.stop_loss_pct,
+        "trailing_stop_atr_mult": risk.trailing_stop_atr_mult,
+        "reward_risk_ratio": risk.reward_risk_ratio,
+    }
+
+
 def render_stops_tp_page() -> None:
     st.header("Trailing Stops & Take-Profits")
     from src.config import get_config
 
     cfg = get_config()
+    settings = risk_settings(cfg)
 
     st.subheader("Configuration")
+    st.caption(
+        f"Showing the `{settings['section']}` section — the limits in force in "
+        f"{settings['mode']} mode."
+    )
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Hard Stop Loss", f"{cfg.risk.stop_loss_pct:.0%}")
-    c2.metric("Trailing Stop", f"{cfg.risk.trailing_stop_atr_mult:.1f}× ATR")
-    c3.metric("Take-Profit Ratio", f"{cfg.risk.reward_risk_ratio:.1f}:1")
+    c1.metric("Hard Stop Loss", f"{settings['stop_loss_pct']:.0%}")
+    c2.metric("Trailing Stop", f"{settings['trailing_stop_atr_mult']:.1f}× ATR")
+    c3.metric("Take-Profit Ratio", f"{settings['reward_risk_ratio']:.1f}:1")
     c4.metric("Position Check", f"Every {cfg.schedule.position_check_interval_min} min")
 
     # ── Try to get live executor state
