@@ -203,25 +203,29 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   formats. It rests on one identity — account value = money paid in + realised
   result + unrealised result — so "realised" is derived, and absorbs fees and
   dividends; it is labelled "banked", never presented as a clean trading
-  result. "Paid in" has three sources, strongest first, and `summarise()`
-  reports which one answered as `invested_basis` so the page can caveat the
-  figure in words:
-  - `funding` — the broker's own records (`AlpacaClient.get_funding_history()`,
-    CSD/CSW/JNLC). Asked for in one request; when that returns nothing, each
-    type is asked for again on its own path (`/account/activities/CSD`) before
-    the account is called unfunded.
-  - `history` — `money.paid_in_estimate()`, the first value the account was ever
-    recorded at. Misses later deposits, so it is labelled "(estimated)".
-  - `holdings` — `money.paid_in_from_holdings()`, cash plus cost basis. Needs no
-    history at all, but counts closed trades as break-even, so what it leaves is
-    only the open result; labelled "(rough estimate)" and the caption says so.
-  A dash beside a live account value tells the reader less than an openly rough
-  figure does, which is why the chain exists — but a figure that is not from the
-  deposit records never appears without its caveat.
-  A day's change is shown only while the market is
+  result. "Paid in" comes from the broker's own deposit records
+  (`AlpacaClient.get_funding_history()`, CSD/CSW/JNLC) or it is absent: asked
+  for in one request, and when that returns nothing each type is asked for again
+  on its own path (`/account/activities/CSD`) — the same data, asked a second
+  way — before the account is called unfunded. There is no estimate behind it;
+  see the no-fallback rule below. A day's change is shown only while the market is
   open: a bare `+0` on a Sunday reads as a flat day instead of no day at all.
   No real amounts belong in code, comments, tests, commits or PR text — the
   repo is public.
+- **No fallback or estimated data, anywhere.** When data the page needs cannot
+  be had, it shows no figure, says plainly what failed and why — in the API's
+  own words where it gave any — and the cause gets fixed. A stand-in is read as
+  the answer however it is labelled, and every figure derived from it inherits
+  the error while looking like a result, so nobody goes looking for a cause.
+  Two stand-ins for "paid in" were built and both removed for this reason: the
+  first value the account was ever recorded at (missed later deposits) and cash
+  plus cost basis (counted closed trades as break-even). `summarise()` takes no
+  stand-in arguments, and `money_problem()` is what the page shows in their
+  place. Retrying a failed read in a different shape is not a fallback — it
+  fetches the SAME data (the per-type activities paths, a period re-asked as
+  explicit dates); substituting a different quantity is. This applies to money
+  figures first but holds generally: a missing input is an error to surface,
+  not a gap to fill.
 - A broker read the dashboard is allowed to survive without must say why it is
   empty, never just be empty. `get_funding_history` and `get_portfolio_history`
   mark every frame `status` ok/empty/error (with `reason`) in `DataFrame.attrs`,
