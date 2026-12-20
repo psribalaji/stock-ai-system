@@ -1739,3 +1739,182 @@ class TestTheMarketComparisonReadsAsEnglish:
 
         assert BENCHMARK == "SPY", "the data is still fetched under the ticker"
         assert "S&P 500" in MARKET_LABEL and "SPY" not in MARKET_LABEL
+
+
+class TestTheMarketIsMeasuredOverTheSameDays:
+    """
+    The yardstick has to cover the account's own days.
+
+    A year-to-date window on an account funded in June measured the account
+    from June and the market from 1 January: a flat market read as a
+    double-digit gain the account had failed to keep up with, and the two
+    figures side by side invited exactly that comparison.
+    """
+
+    def _funded_midyear(self):
+        """An account with no record before the day it was funded."""
+        return _history(
+            ("2026-03-05", 1000.0),
+            ("2026-07-20", 940.0),
+            ("2026-11-30", 910.0),
+        )
+
+    def test_the_window_reports_the_day_it_measures_from(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            self._funded_midyear(), _funding(),
+            dt.date(2026, 1, 1), dt.date(2026, 12, 20),
+        )
+
+        assert window["opened_on"] == dt.date(2026, 3, 5), (
+            "year-to-date, but the account's record starts in March"
+        )
+        assert window["as_of"] == dt.date(2026, 11, 30)
+
+    def test_the_opening_day_is_the_one_before_the_window_when_there_is_one(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-11", 1000.0), ("2026-12-14", 1100.0)),
+            _funding(), dt.date(2026, 12, 12), dt.date(2026, 12, 14),
+        )
+
+        assert window["opened_on"] == dt.date(2026, 12, 11)
+        assert window["opened"] == 1000.0, "and it is that day's value"
+
+    def test_an_unusable_history_reports_no_opening_day(self):
+        from dashboard.money import window_performance
+
+        assert window_performance(pd.DataFrame())["opened_on"] is None
+
+    def test_the_market_is_asked_for_the_accounts_own_dates(self, monkeypatch):
+        """The fix: the benchmark gets opened_on and as_of, not the picked dates."""
+        import datetime as dt
+
+        import dashboard.views.today as today
+
+        asked = []
+        monkeypatch.setattr(
+            today, "_load_history",
+            lambda start, end: (self._funded_midyear(), "ok", None))
+        monkeypatch.setattr(
+            today, "_load_benchmark_window_pct",
+            lambda start, end, ticker: asked.append((start, end)) or 0.2)
+        monkeypatch.setattr(
+            today, "_period_choice",
+            lambda: ("Year to date", dt.date(2026, 1, 1), dt.date(2026, 12, 20)))
+
+        today._render_period(_funding())
+
+        assert asked == [(dt.date(2026, 3, 5), dt.date(2026, 11, 30))], (
+            "the market must cover the days the account's figure covers"
+        )
+
+    def test_the_reader_is_told_the_stretch_is_shorter_than_the_label(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+        from dashboard.views.today import period_lines
+
+        window = window_performance(
+            self._funded_midyear(), _funding(),
+            dt.date(2026, 1, 1), dt.date(2026, 12, 20),
+        )
+        lines = " ".join(
+            period_lines(window, "Year to date", asked_from=dt.date(2026, 1, 1))
+        )
+
+        assert "05 Mar 2026" in lines and "01 Jan 2026" in lines
+        assert "no record before" in lines
+        assert "same days" in lines, "and that the market figure matches it"
+
+    def test_nothing_is_said_when_the_window_starts_where_it_was_asked_to(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+        from dashboard.views.today import period_lines
+
+        window = window_performance(
+            _history(("2026-12-11", 1000.0), ("2026-12-14", 1100.0)),
+            _funding(), dt.date(2026, 12, 12), dt.date(2026, 12, 14),
+        )
+        lines = " ".join(
+            period_lines(window, "7 days", asked_from=dt.date(2026, 12, 12))
+        )
+
+        assert "no record before" not in lines
+
+    def test_the_lines_still_read_without_the_asked_date(self):
+        """period_lines is called elsewhere; the new argument is optional."""
+        from dashboard.views.today import period_lines
+
+        from dashboard.money import window_performance
+
+        window = window_performance(self._funded_midyear(), _funding())
+        assert "no record before" not in " ".join(period_lines(window, "All time"))
+
+
+class TestAStalePriceIsNotAnAnswer:
+    """
+    A stored file that stopped months ago must not answer for today.
+
+    The stored SPY history ends wherever the last data sync left it. Taking its
+    final row as the close for any later date returned a July price as a
+    December one — a number from the wrong season, shown as the market's answer.
+    """
+
+    def _bars(self, *days):
+        return pd.DataFrame([
+            {"timestamp": pd.Timestamp(day, tz="UTC"), "close": close}
+            for day, close in days
+        ])
+
+    def test_a_close_months_old_is_refused(self):
+        import datetime as dt
+
+        from dashboard.views.today import _price_on
+
+        bars = self._bars(("2026-07-14", 100.0), ("2026-07-15", 101.0))
+
+        assert _price_on(bars, dt.date(2026, 12, 18)) is None
+
+    def test_the_friday_close_answers_for_the_weekend(self):
+        import datetime as dt
+
+        from dashboard.views.today import _price_on
+
+        bars = self._bars(("2026-12-17", 100.0), ("2026-12-18", 101.0))
+
+        assert _price_on(bars, dt.date(2026, 12, 20)) == 101.0
+
+    def test_the_days_own_close_is_used_when_it_is_there(self):
+        import datetime as dt
+
+        from dashboard.views.today import _price_on
+
+        bars = self._bars(("2026-12-17", 100.0), ("2026-12-18", 101.0))
+
+        assert _price_on(bars, dt.date(2026, 12, 17)) == 100.0
+
+    def test_a_day_before_the_history_starts_is_none(self):
+        import datetime as dt
+
+        from dashboard.views.today import _price_on
+
+        bars = self._bars(("2026-12-17", 100.0))
+
+        assert _price_on(bars, dt.date(2026, 1, 5)) is None
+
+    def test_no_bars_and_no_date_are_both_none(self):
+        import datetime as dt
+
+        from dashboard.views.today import _price_on
+
+        assert _price_on(None, dt.date(2026, 12, 18)) is None
+        assert _price_on(pd.DataFrame(), dt.date(2026, 12, 18)) is None
+        assert _price_on(self._bars(("2026-12-18", 101.0)), None) is None

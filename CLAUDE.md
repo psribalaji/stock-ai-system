@@ -278,6 +278,21 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   empty panel. When the account held nothing at the start, the percentage is
   against what was paid in during the window, and when even that is zero there
   is no percentage to show.
+- A window's dates are what the reader asked for; `window_performance`'s
+  `opened_on` and `as_of` are the two days the result is actually measured
+  between, and they differ whenever the account has no record at an end of the
+  window. Anything shown beside that result is measured between THOSE two days
+  — the benchmark above all: a year-to-date window on an account funded
+  part-way through the year measured the account from the funding day and the
+  market from 1 January, so a market that barely moved over the account's own
+  life showed a large gain the account appeared to have missed. `_render_period` passes `opened_on`/`as_of`
+  to `_load_benchmark_window_pct`, and when the measured start is later than the
+  asked one `period_lines` says so rather than letting the label imply the
+  longer stretch. A benchmark price is refused when no source has that day:
+  `today._price_on` returns the last close at or before the day only within
+  `_PRICE_STALENESS_DAYS`, because the stored OHLCV file ends wherever the last
+  sync left it and its final row was being returned as the close for any later
+  date — a price from another season presented as the answer.
 - `dashboard/views/today.py` is the dashboard's home screen and the default
   page. It only reads, and it stays cheap: the shadow-run line counts recorded
   picks and never scores them, because scoring fetches price history and this is
