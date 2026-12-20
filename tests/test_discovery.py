@@ -1098,3 +1098,324 @@ class TestApprovalGate:
         assert manager.approve("WAIT") is True
         assert _status_of(manager, "WAIT") == STATUS_APPROVED
         assert "WAIT" in manager.get_tradeable_universe()
+
+
+# ── TestShadowRun ─────────────────────────────────────────────────────────────
+#
+# Shadow mode records what each source WOULD have picked and holds the named
+# sources out of the trading universe, so a new source can be judged on its own
+# picks before it is trusted.
+
+def _shadow_manager(tmp_path: Path, **kwargs):
+    from src.discovery.universe_manager import UniverseManager
+    kwargs.setdefault("auto_approve", True)
+    kwargs.setdefault("auto_approve_min_score", 0.0)
+    kwargs.setdefault("shadow_log_enabled", True)
+    kwargs.setdefault("shadow_sources", ["earnings", "strength"])
+    return UniverseManager(base_path=str(tmp_path), sync_to_s3=False, **kwargs)
+
+
+def _shadow_log(tmp_path: Path):
+    from src.discovery.shadow_log import ShadowLog
+    return ShadowLog(base_path=str(tmp_path), sync_to_s3=False)
+
+
+def _bars(dates: list[str], closes: list[float]) -> pd.DataFrame:
+    return pd.DataFrame({"close": closes}, index=pd.to_datetime(dates))
+
+
+def _trading_days(start: str, n: int) -> list[str]:
+    return [d.strftime("%Y-%m-%d") for d in pd.bdate_range(start, periods=n)]
+
+
+class TestShadowHoldBack:
+
+    def test_shadow_only_candidate_never_reaches_the_universe(self, tmp_path: Path):
+        """A name only a shadowed source found is recorded, not traded."""
+        manager = _shadow_manager(tmp_path)
+        added   = manager.add_candidates([
+            _make_screened("SHDW", mention_spike=20.0, sources=["earnings"]),
+        ])
+
+        assert added == 0
+        assert manager.get_watchlist().empty
+        assert "SHDW" not in manager.get_tradeable_universe()
+
+    def test_live_source_candidate_is_unaffected(self, tmp_path: Path):
+        """Shadowing one source must not suppress what the live sources find."""
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        manager = _shadow_manager(tmp_path)
+        manager.add_candidates([_make_screened("LIVE", mention_spike=20.0, sources=["reddit"])])
+
+        df = manager.get_watchlist()
+        assert df.loc[df["ticker"] == "LIVE", "status"].iloc[-1] == STATUS_APPROVED
+
+    def test_mixed_candidate_is_not_held_back(self, tmp_path: Path):
+        """A shadowed source tagging a name a live source also found is harmless."""
+        manager = _shadow_manager(tmp_path)
+        added   = manager.add_candidates([
+            _make_screened("BOTH", mention_spike=20.0, sources=["earnings", "reddit"]),
+        ])
+
+        assert added == 1
+        assert "BOTH" in manager.get_tradeable_universe()
+
+    def test_no_shadow_sources_holds_nothing_back(self, tmp_path: Path):
+        """Recording without holding back is a valid setup."""
+        manager = _shadow_manager(tmp_path, shadow_sources=[])
+        added   = manager.add_candidates([
+            _make_screened("FREE", mention_spike=20.0, sources=["earnings"]),
+        ])
+
+        assert added == 1
+        assert "FREE" in manager.get_tradeable_universe()
+
+    def test_held_back_candidate_is_still_recorded(self, tmp_path: Path):
+        """The whole point: the pick is logged even though it is not traded."""
+        manager = _shadow_manager(tmp_path)
+        manager.add_candidates([_make_screened("SHDW", mention_spike=20.0, sources=["earnings"])])
+
+        picks = _shadow_log(tmp_path).load_all()
+        assert list(picks["ticker"]) == ["SHDW"]
+        assert bool(picks["held_back"].iloc[0]) is True
+
+    def test_logging_off_records_nothing(self, tmp_path: Path):
+        """shadow_log_enabled false writes no file."""
+        manager = _shadow_manager(tmp_path, shadow_log_enabled=False, shadow_sources=[])
+        manager.add_candidates([_make_screened("QUIET", sources=["reddit"])])
+
+        assert _shadow_log(tmp_path).load_all().empty
+
+    def test_shadow_defaults_are_off(self):
+        """Neither shadow setting is on by default."""
+        from src.config import DiscoveryConfig
+
+        d = DiscoveryConfig()
+        assert d.shadow_log_enabled is False
+        assert d.shadow_sources == []
+
+
+class TestShadowLog:
+
+    def test_records_the_fields_the_report_needs(self, tmp_path: Path):
+        """Ticker, source, score, date and price at pick are all captured."""
+        log = _shadow_log(tmp_path)
+        log.record([_make_screened("AAA", mention_spike=10.0, sources=["strength"],
+                                   discovery_score=14.0)])
+
+        row = log.load_all().iloc[0]
+        assert row["ticker"] == "AAA"
+        assert row["primary_source"] == "strength"
+        assert float(row["discovery_score"]) == 14.0
+        assert float(row["price_at_pick"]) == 100.0
+        assert row["pick_date"] == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def test_primary_source_is_the_highest_weighted_one(self, tmp_path: Path):
+        """A mixed pick is attributed to the source that drove its score."""
+        log = _shadow_log(tmp_path)
+        log.record([_make_screened("MIX", sources=["reddit", "earnings", "news"])])
+
+        assert log.load_all()["primary_source"].iloc[0] == "earnings"
+
+    def test_failed_screens_are_not_recorded(self, tmp_path: Path):
+        """Only candidates that cleared the screener count as picks."""
+        log = _shadow_log(tmp_path)
+        written = log.record([_make_screened("BAD", passed=False)])
+
+        assert written == 0
+        assert log.load_all().empty
+
+    def test_rescans_do_not_inflate_pick_counts(self, tmp_path: Path):
+        """The same ticker from the same source on the same day stays one row."""
+        log = _shadow_log(tmp_path)
+        log.record([_make_screened("DUP", mention_spike=5.0, sources=["reddit"])])
+        log.record([_make_screened("DUP", mention_spike=9.0, sources=["reddit"])])
+
+        picks = log.load_all()
+        assert len(picks) == 1
+        assert float(picks["mention_spike"].iloc[0]) == 9.0   # refreshed, not duplicated
+
+    def test_two_sources_same_ticker_are_separate_picks(self, tmp_path: Path):
+        """Each source is scored on its own picks, so attribution is per source."""
+        log = _shadow_log(tmp_path)
+        log.record([_make_screened("TWO", sources=["reddit"])])
+        log.record([_make_screened("TWO", sources=["news"])])
+
+        assert sorted(log.load_all()["primary_source"]) == ["news", "reddit"]
+
+    def test_score_falls_back_to_spike_times_weight(self, tmp_path: Path):
+        """A pick with no precomputed score is still scored consistently."""
+        log = _shadow_log(tmp_path)
+        log.record([_make_screened("FALL", mention_spike=10.0, sources=["reddit"])])
+
+        assert float(log.load_all()["discovery_score"].iloc[0]) == 5.0  # 10 x 0.5
+
+    def test_recording_never_raises(self, tmp_path: Path):
+        """A shadow-log failure must not break a live discovery scan."""
+        log = _shadow_log(tmp_path)
+        with patch.object(log, "_load", side_effect=RuntimeError("disk gone")):
+            assert log.record([_make_screened("ZZZ")]) == 0
+
+    def test_load_all_is_empty_before_any_scan(self, tmp_path: Path):
+        """No directory yet is not an error."""
+        assert _shadow_log(tmp_path).load_all().empty
+
+
+class TestShadowReportReturns:
+
+    def _report(self, tmp_path: Path, bars: dict):
+        from src.discovery.shadow_report import ShadowReport
+        return ShadowReport(shadow_log=_shadow_log(tmp_path),
+                            bars_loader=lambda t: bars.get(t, pd.DataFrame()))
+
+    def test_forward_returns_count_trading_days(self, tmp_path: Path):
+        """5/10/20 are bars, not calendar days."""
+        days   = _trading_days("2026-01-05", 30)
+        closes = [100.0 + i for i in range(30)]          # +1 per trading day
+        rep    = self._report(tmp_path, {"AAA": _bars(days, closes)})
+
+        out = rep.forward_returns("AAA", days[0])
+        assert round(out[5], 2) == 5.0
+        assert round(out[10], 2) == 10.0
+        assert round(out[20], 2) == 20.0
+
+    def test_recent_pick_has_no_long_horizon_number(self, tmp_path: Path):
+        """A pick without 20 bars of history scores None, not zero."""
+        days = _trading_days("2026-01-05", 8)
+        rep  = self._report(tmp_path, {"AAA": _bars(days, [100.0] * 8)})
+
+        out = rep.forward_returns("AAA", days[0])
+        assert out[5] == 0.0
+        assert out[10] is None and out[20] is None
+
+    def test_entry_is_the_first_bar_on_or_after_the_pick(self, tmp_path: Path):
+        """A pick made on a holiday enters at the next session."""
+        days = _trading_days("2026-01-05", 30)
+        rep  = self._report(tmp_path, {"AAA": _bars(days, [100.0 + i for i in range(30)])})
+
+        # 2026-01-03 is a Saturday; entry should be the 2026-01-05 bar at 100.
+        assert round(rep.forward_returns("AAA", "2026-01-03")[5], 2) == 5.0
+
+    def test_missing_price_history_scores_none(self, tmp_path: Path):
+        """An unknown ticker yields None at every horizon, never a fake zero."""
+        rep = self._report(tmp_path, {})
+        assert rep.forward_returns("GONE", "2026-01-05") == {5: None, 10: None, 20: None}
+
+    def test_excess_is_return_minus_benchmark(self, tmp_path: Path):
+        """Each pick is also measured against the benchmark over the same window."""
+        days = _trading_days("2026-01-05", 30)
+        bars = {
+            "AAA": _bars(days, [100.0 * (1 + 0.01) ** i for i in range(30)]),
+            "SPY": _bars(days, [100.0] * 30),
+        }
+        log = _shadow_log(tmp_path)
+        log.record([_make_screened("AAA", sources=["earnings"])])
+
+        rep = self._report(tmp_path, bars)
+        picks, _ = rep.build()
+        # Pick date is today, not the fixture window, so force the lookup window.
+        out = rep.forward_returns("AAA", days[0])
+        bench = rep.forward_returns("SPY", days[0])
+        assert out[5] > 0 and bench[5] == 0.0
+        assert not picks.empty
+
+
+class TestShadowReportSummary:
+
+    def _report_with_picks(self, tmp_path: Path, picks: list[tuple[str, str, float]]):
+        """picks: (ticker, source, total_pct_move_over_30_bars)."""
+        from src.discovery.shadow_report import ShadowReport
+
+        days = _trading_days("2026-01-05", 40)
+        bars = {"SPY": _bars(days, [100.0] * 40)}
+        log  = _shadow_log(tmp_path)
+
+        for ticker, source, move in picks:
+            step = (1 + move / 100.0) ** (1 / 39)
+            bars[ticker] = _bars(days, [100.0 * step ** i for i in range(40)])
+            log.record([_make_screened(ticker, sources=[source])])
+
+        # Rewrite pick_date into the fixture window so the bars line up.
+        path = log.path_for(datetime.now(timezone.utc))
+        df = pd.read_parquet(path)
+        df["pick_date"] = days[0]
+        df.to_parquet(path, index=False)
+
+        return ShadowReport(shadow_log=log, bars_loader=lambda t: bars.get(t, pd.DataFrame()))
+
+    def test_summary_has_one_row_per_source(self, tmp_path: Path):
+        rep = self._report_with_picks(tmp_path, [
+            ("AAA", "earnings", 20.0),
+            ("BBB", "earnings", 10.0),
+            ("CCC", "reddit",   -5.0),
+        ])
+        _, summary = rep.build()
+
+        assert sorted(summary["source"]) == ["earnings", "reddit"]
+        assert int(summary.loc[summary["source"] == "earnings", "picks"].iloc[0]) == 2
+
+    def test_summary_separates_a_winning_source_from_a_losing_one(self, tmp_path: Path):
+        rep = self._report_with_picks(tmp_path, [
+            ("AAA", "earnings", 20.0),
+            ("CCC", "reddit",   -20.0),
+        ])
+        _, summary = rep.build()
+
+        earnings = summary.loc[summary["source"] == "earnings"].iloc[0]
+        reddit   = summary.loc[summary["source"] == "reddit"].iloc[0]
+        assert earnings["median_20"] > 0 > reddit["median_20"]
+        assert earnings["win_rate_20"] == 1.0
+        assert reddit["win_rate_20"] == 0.0
+
+    def test_excess_vs_benchmark_is_reported(self, tmp_path: Path):
+        """A flat benchmark means excess equals the raw return."""
+        rep = self._report_with_picks(tmp_path, [("AAA", "strength", 20.0)])
+        _, summary = rep.build()
+
+        row = summary.iloc[0]
+        assert round(float(row["excess_20"]), 1) == round(float(row["median_20"]), 1)
+
+    def test_min_picks_hides_thin_sources(self, tmp_path: Path):
+        rep = self._report_with_picks(tmp_path, [
+            ("AAA", "earnings", 10.0),
+            ("BBB", "earnings", 10.0),
+            ("CCC", "reddit",   10.0),
+        ])
+        _, summary = rep.build(min_picks=2)
+
+        assert list(summary["source"]) == ["earnings"]
+
+    def test_build_on_an_empty_log_is_empty(self, tmp_path: Path):
+        from src.discovery.shadow_report import ShadowReport
+
+        rep = ShadowReport(shadow_log=_shadow_log(tmp_path), bars_loader=lambda t: pd.DataFrame())
+        picks, summary = rep.build()
+
+        assert picks.empty and summary.empty
+
+    def test_status_reports_progress(self, tmp_path: Path):
+        rep = self._report_with_picks(tmp_path, [("AAA", "earnings", 10.0)])
+        status = rep.status()
+
+        assert status["picks"] == 1
+        assert status["sources"] == ["earnings"]
+        assert status["mature_20d"] == 1
+
+    def test_status_on_an_empty_log(self, tmp_path: Path):
+        from src.discovery.shadow_report import ShadowReport
+
+        rep = ShadowReport(shadow_log=_shadow_log(tmp_path), bars_loader=lambda t: pd.DataFrame())
+        assert rep.status()["picks"] == 0
+
+    def test_report_places_no_orders_and_writes_nothing(self, tmp_path: Path):
+        """The report is read-only: no Alpaca client, no writes to the log."""
+        rep = self._report_with_picks(tmp_path, [("AAA", "earnings", 10.0)])
+        before = _shadow_log(tmp_path).load_all().copy()
+
+        with patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            rep.build()
+            alpaca.assert_not_called()
+
+        after = _shadow_log(tmp_path).load_all()
+        assert len(after) == len(before)

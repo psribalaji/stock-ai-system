@@ -259,6 +259,21 @@ Approval is a hybrid gate (UniverseManager._should_auto_approve), not all-or-not
 - Lower the cutoff as the bot earns trust; auto_approve_min_score 0.0 restores
   approve-everything behaviour, and auto_approve false restores approve-nothing.
 
+Shadow run (src/discovery/shadow_log.py, shadow_report.py — both off by default):
+- discovery.shadow_log_enabled records every screened candidate (ticker,
+  primary source, score, date, price at pick) to
+  data/discovery/shadow/YYYY-MM.parquet. Recording alone changes no behaviour.
+- discovery.shadow_sources additionally HOLDS BACK the named sources: a
+  candidate only they found is recorded and dropped, never entering the
+  watchlist or the universe. A candidate a live source also found is
+  unaffected, so shadowing never suppresses live finds.
+- Score the picks with `python scripts/shadow_report.py` or the Shadow Run
+  section of the dashboard's Discovery page: forward return at 5, 10 and 20
+  TRADING days per source, win rate, and median excess vs
+  discovery.price_strength_benchmark. A pick too recent to score reads as None,
+  never 0.
+- Use it to judge a new source on this account's own picks before trusting it.
+
 Key rules:
 - Auto-approval never skips the rest of the pipeline: approved tickers still
   need confidence >= 0.60 to generate orders

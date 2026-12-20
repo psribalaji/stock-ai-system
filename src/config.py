@@ -182,6 +182,19 @@ class DiscoveryConfig(BaseModel):
     price_strength_min_rel_3m:       float = 0.05   # +5pp vs benchmark over ~3 months
     price_strength_min_rel_6m:       float = 0.10   # +10pp vs benchmark over ~6 months
 
+    # ── Shadow run ───────────────────────────────────────────────
+    # shadow_log_enabled records every screened candidate — ticker, source,
+    # score, date, price at pick — to data/discovery/shadow/YYYY-MM.parquet so
+    # each source can be scored on its own picks later. Recording alone changes
+    # no behaviour.
+    # shadow_sources additionally HOLDS BACK the named sources: a candidate
+    # found only by these is recorded and then dropped, never entering the
+    # watchlist or the trading universe. A candidate another source also found
+    # is unaffected. Use it to observe a new source for a few weeks before
+    # trusting it, e.g. ["earnings", "strength"].
+    shadow_log_enabled: bool      = False
+    shadow_sources:     List[str] = []
+
     # ── Candidate ranking ────────────────────────────────────────
     # Multiplier applied to each source's raw signal when ranking candidates.
     # Reddit chatter is deliberately the lowest-weighted source: it is a small

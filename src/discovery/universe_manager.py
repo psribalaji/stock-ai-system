@@ -60,6 +60,8 @@ class UniverseManager:
         sync_to_s3: bool | None = None,
         auto_approve: bool | None = None,
         auto_approve_min_score: float | None = None,
+        shadow_log_enabled: bool | None = None,
+        shadow_sources: list[str] | None = None,
     ) -> None:
         self.config = get_config()
         self.base = Path(base_path)
@@ -72,6 +74,38 @@ class UniverseManager:
             if auto_approve_min_score is not None
             else getattr(self.config.discovery, "auto_approve_min_score", 0.0)
         )
+        self._shadow_log_enabled = (
+            shadow_log_enabled
+            if shadow_log_enabled is not None
+            else bool(getattr(self.config.discovery, "shadow_log_enabled", False))
+        )
+        self._shadow_sources = set(
+            shadow_sources
+            if shadow_sources is not None
+            else (getattr(self.config.discovery, "shadow_sources", []) or [])
+        )
+
+    # ── Shadow run ────────────────────────────────────────────────────────────
+
+    def _is_shadow_only(self, st: ScreenedTicker) -> bool:
+        """
+        True when every source that found this candidate is a shadow source.
+
+        A candidate another, non-shadow source also found is NOT held back —
+        shadowing a new source must not suppress names the live sources find.
+
+        Args:
+            st: Screened candidate.
+
+        Returns:
+            Whether the candidate should be recorded but kept out of the universe.
+        """
+        if not self._shadow_sources:
+            return False
+        sources = set(getattr(st.trending_data, "sources", []) or [])
+        if not sources:
+            return False
+        return sources.issubset(self._shadow_sources)
 
     # ── Approval gate ─────────────────────────────────────────────────────────
 
@@ -132,8 +166,28 @@ class UniverseManager:
         now = datetime.now(timezone.utc)
         added = 0
 
+        # Shadow run: record what every source picked, then drop the candidates
+        # that only a shadowed source found. Recording happens before the
+        # approval gate so the log shows the picks as the scanner saw them.
+        held_back = {st.ticker for st in screened if st.passed and self._is_shadow_only(st)}
+        if self._shadow_log_enabled:
+            try:
+                from src.discovery.shadow_log import ShadowLog
+                ShadowLog(base_path=str(self.base), sync_to_s3=self._sync).record(
+                    screened, held_back_tickers=held_back
+                )
+            except Exception as exc:
+                logger.warning(f"[UniverseManager] Shadow logging skipped: {exc}")
+
         for st in screened:
             if not st.passed:
+                continue
+
+            if st.ticker in held_back:
+                logger.info(
+                    f"[UniverseManager] {st.ticker} held back — found only by shadowed "
+                    f"source(s) {','.join(st.trending_data.sources)}; recorded, not traded"
+                )
                 continue
 
             if not df.empty:
