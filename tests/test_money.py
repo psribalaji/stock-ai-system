@@ -356,13 +356,46 @@ class TestMoneyLines:
 
         assert "banked" in lines and "open positions" in lines
 
-    def test_it_explains_a_missing_funding_history(self):
+    def test_it_explains_a_refused_funding_history(self):
+        """The reason travels with the result, so the page can name it."""
         from dashboard.views.today import money_lines
 
-        lines = " ".join(money_lines(self._summary(funding=None)))
+        refused = pd.DataFrame()
+        refused.attrs["status"] = "error"
+        refused.attrs["reason"] = "403 forbidden"
 
-        assert "funding history" in lines
+        lines = " ".join(money_lines(self._summary(funding=refused)))
+
+        assert "refused" in lines and "403 forbidden" in lines
         assert "Everything else is live" in lines
+
+    def test_an_account_with_no_recorded_deposits_is_worded_differently(self):
+        """
+        A paper account is funded without a deposit record. Saying "could not
+        read" there blames a failure that did not happen.
+        """
+        from dashboard.views.today import money_lines
+
+        none_recorded = pd.DataFrame()
+        none_recorded.attrs["status"] = "empty"
+
+        lines = " ".join(money_lines(self._summary(funding=none_recorded)))
+
+        assert "records no deposits" in lines
+        assert "refused" not in lines
+
+    def test_an_estimated_paid_in_says_so_and_why(self):
+        from dashboard.views.today import money_lines
+
+        refused = pd.DataFrame()
+        refused.attrs["status"] = "error"
+
+        lines = " ".join(money_lines(
+            self._summary(funding=refused, invested_estimate=900.0)
+        ))
+
+        assert "estimated" in lines
+        assert "approximate" in lines
 
     def test_it_says_the_market_is_closed_rather_than_showing_a_flat_day(self):
         from dashboard.views.today import money_lines
@@ -1044,3 +1077,155 @@ class TestHistoryLookback:
         _load_history.clear()
 
         assert _load_history(dt.date(2026, 12, 14), dt.date(2026, 12, 20)).empty
+
+
+# ── 9. When the funding history cannot be had ─────────────────────
+#
+# The hosted dashboard showed "paid in" and the overall result as dashes with
+# "could not read the funding history", while every live figure rendered. The
+# call is separate from the rest, so it can fail on its own — and an account the
+# broker records no deposits for looked identical to a refused request.
+
+
+class TestFundingStatus:
+
+    def test_a_refused_call_is_marked_as_refused(self):
+        from unittest.mock import MagicMock
+
+        from src.ingestion.alpaca_client import AlpacaClient
+
+        client = AlpacaClient.__new__(AlpacaClient)
+        client._trading_client = MagicMock()
+        client._trading_client.get.side_effect = RuntimeError("403 forbidden")
+
+        frame = client.get_funding_history()
+
+        assert frame.empty
+        assert frame.attrs["status"] == "error"
+        assert "403" in frame.attrs["reason"]
+
+    def test_an_account_with_no_deposits_is_marked_as_empty(self):
+        from unittest.mock import MagicMock
+
+        from src.ingestion.alpaca_client import AlpacaClient
+
+        client = AlpacaClient.__new__(AlpacaClient)
+        client._trading_client = MagicMock()
+        client._trading_client.get.return_value = []
+
+        frame = client.get_funding_history()
+
+        assert frame.empty
+        assert frame.attrs["status"] == "empty"
+        assert frame.attrs.get("reason") is None
+
+    def test_a_good_call_is_marked_ok(self):
+        from unittest.mock import MagicMock
+
+        from src.ingestion.alpaca_client import AlpacaClient
+
+        client = AlpacaClient.__new__(AlpacaClient)
+        client._trading_client = MagicMock()
+        client._trading_client.get.return_value = [
+            {"date": "2026-06-10", "activity_type": "CSD", "net_amount": "500",
+             "description": ""},
+        ]
+
+        assert client.get_funding_history().attrs["status"] == "ok"
+
+    def test_the_reason_survives_the_dashboard_cache(self):
+        """st.cache_data pickles what a loader returns; attrs must survive it."""
+        import pickle
+
+        frame = pd.DataFrame()
+        frame.attrs["status"] = "error"
+        frame.attrs["reason"] = "403 forbidden"
+
+        assert pickle.loads(pickle.dumps(frame)).attrs["reason"] == "403 forbidden"
+
+    def test_net_deposits_passes_the_status_through(self):
+        from dashboard.money import net_deposits
+
+        refused = pd.DataFrame()
+        refused.attrs["status"] = "error"
+        refused.attrs["reason"] = "403 forbidden"
+
+        result = net_deposits(refused)
+
+        assert result["net"] is None
+        assert result["status"] == "error"
+        assert result["reason"] == "403 forbidden"
+
+    def test_an_unmarked_empty_frame_reads_as_unknown(self):
+        from dashboard.money import net_deposits
+
+        assert net_deposits(pd.DataFrame())["status"] == "unknown"
+        assert net_deposits(None)["status"] == "unknown"
+
+
+class TestPaidInEstimate:
+
+    def test_the_first_funded_day_is_the_estimate(self):
+        from dashboard.money import paid_in_estimate
+
+        assert paid_in_estimate(_history(
+            ("2026-06-10", 500.0), ("2026-06-11", 503.0),
+        )) == pytest.approx(500.0)
+
+    def test_days_before_funding_are_skipped(self):
+        """The broker records the account's empty days as zero."""
+        from dashboard.money import paid_in_estimate
+
+        assert paid_in_estimate(_history(
+            ("2026-03-10", 0.0), ("2026-06-10", 500.0),
+        )) == pytest.approx(500.0)
+
+    def test_rows_out_of_order_still_give_the_earliest(self):
+        from dashboard.money import paid_in_estimate
+
+        frame = _history(("2026-12-14", 450.0), ("2026-06-10", 500.0))
+
+        assert paid_in_estimate(frame) == pytest.approx(500.0)
+
+    def test_no_history_is_no_estimate(self):
+        from dashboard.money import paid_in_estimate
+
+        assert paid_in_estimate(None) is None
+        assert paid_in_estimate(pd.DataFrame()) is None
+        assert paid_in_estimate(_history(("2026-03-10", 0.0))) is None
+
+    def test_the_estimate_fills_in_paid_in_and_the_result(self):
+        from dashboard.money import summarise
+
+        refused = pd.DataFrame()
+        refused.attrs["status"] = "error"
+
+        summary = summarise(
+            _account(equity=1000.0, cash=1000.0), _positions(),
+            funding=refused, invested_estimate=800.0,
+        )
+
+        assert summary["invested"] == pytest.approx(800.0)
+        assert summary["invested_is_estimate"] is True
+        assert summary["pnl"] == pytest.approx(200.0)
+        assert summary["pnl_pct"] == pytest.approx(25.0)
+
+    def test_a_real_funding_history_is_never_overridden(self):
+        from dashboard.money import summarise
+
+        summary = summarise(
+            _account(equity=1000.0, cash=1000.0), _positions(),
+            funding=_funding({"net_amount": 900.0}),
+            invested_estimate=10.0,
+        )
+
+        assert summary["invested"] == pytest.approx(900.0)
+        assert summary["invested_is_estimate"] is False
+
+    def test_without_an_estimate_nothing_is_invented(self):
+        from dashboard.money import summarise
+
+        summary = summarise(_account(), _positions(), funding=None)
+
+        assert summary["invested"] is None
+        assert summary["invested_is_estimate"] is False
