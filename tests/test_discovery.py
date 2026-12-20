@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from contextlib import ExitStack, contextmanager
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import pandas as pd
@@ -63,14 +64,44 @@ def _make_screened(
     )
 
 
+_SCANNER_SOURCES = {
+    "news":     "_scan_news_velocity",
+    "reddit":   "_scan_apewisdom",
+    "movers":   "_scan_market_movers",
+    "earnings": "_scan_earnings_momentum",
+    "strength": "_scan_price_strength",
+}
+
+
+@contextmanager
+def _pinned_scanners(**returns):
+    """
+    Patch EVERY TrendScanner source, returning [] for any not named.
+
+    Tests of scan() must see only the sources they set up: patching a subset
+    leaves the rest reading config.yaml, so switching a scanner on there would
+    make unrelated tests hit live APIs and change behaviour.
+
+    Usage: with _pinned_scanners(news=[hit], reddit=[other]):
+    """
+    unknown = set(returns) - set(_SCANNER_SOURCES)
+    assert not unknown, f"unknown source(s): {sorted(unknown)}"
+    with ExitStack() as stack:
+        for source, method in _SCANNER_SOURCES.items():
+            stack.enter_context(patch(
+                f"src.discovery.trend_scanner.TrendScanner.{method}",
+                return_value=returns.get(source, []),
+            ))
+        yield
+
+
 # ── TestTrendScanner ──────────────────────────────────────────────────────────
 
 class TestTrendScanner:
 
     def test_scan_returns_list(self):
         """scan() should always return a list (even on empty results)."""
-        with patch("src.discovery.trend_scanner.TrendScanner._scan_news_velocity", return_value=[]), \
-             patch("src.discovery.trend_scanner.TrendScanner._scan_apewisdom", return_value=[]):
+        with _pinned_scanners():
             from src.discovery.trend_scanner import TrendScanner
             scanner = TrendScanner()
             result  = scanner.scan()
@@ -84,9 +115,7 @@ class TestTrendScanner:
         cfg = get_config()
         existing_ticker = cfg.assets.stocks[0]  # e.g. "NVDA"
 
-        with patch("src.discovery.trend_scanner.TrendScanner._scan_news_velocity",
-                   return_value=[_make_trending(existing_ticker)]), \
-             patch("src.discovery.trend_scanner.TrendScanner._scan_apewisdom", return_value=[]):
+        with _pinned_scanners(news=[_make_trending(existing_ticker)]):
             scanner = TrendScanner()
             result  = scanner.scan()
             tickers = [t.ticker for t in result]
@@ -163,10 +192,7 @@ class TestTrendScanner:
         news_hit    = _make_trending(same_ticker, sources=["news"])
         reddit_hit  = _make_trending(same_ticker, sources=["reddit"])
 
-        with patch("src.discovery.trend_scanner.TrendScanner._scan_news_velocity",
-                   return_value=[news_hit]), \
-             patch("src.discovery.trend_scanner.TrendScanner._scan_apewisdom",
-                   return_value=[reddit_hit]):
+        with _pinned_scanners(news=[news_hit], reddit=[reddit_hit]):
             scanner = TrendScanner()
             result  = scanner.scan()
             tickers = [t.ticker for t in result]
@@ -182,9 +208,7 @@ class TestTrendScanner:
         # Create 30 unique non-universe tickers
         candidates = [_make_trending(f"ZZ{i:02d}") for i in range(30)]
 
-        with patch("src.discovery.trend_scanner.TrendScanner._scan_news_velocity",
-                   return_value=candidates), \
-             patch("src.discovery.trend_scanner.TrendScanner._scan_apewisdom", return_value=[]):
+        with _pinned_scanners(news=candidates):
             scanner = TrendScanner()
             result  = scanner.scan()
             assert len(result) <= 20  # default max_candidates
@@ -915,6 +939,10 @@ def _manager(tmp_path: Path, **kwargs):
     from src.discovery.universe_manager import UniverseManager
     kwargs.setdefault("auto_approve", True)
     kwargs.setdefault("auto_approve_min_score", 7.5)
+    # Pin the shadow settings: these tests are about the approval gate, so they
+    # must not change behaviour when a source is shadowed in config.yaml.
+    kwargs.setdefault("shadow_log_enabled", False)
+    kwargs.setdefault("shadow_sources", [])
     return UniverseManager(base_path=str(tmp_path), sync_to_s3=False, **kwargs)
 
 
