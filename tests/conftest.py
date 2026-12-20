@@ -76,9 +76,52 @@ def no_outbound_notifications(monkeypatch, request):
     monkeypatch.setattr(notifications, "_notifier", None, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def no_s3_from_tests(monkeypatch, request):
+    """
+    Stop any test from reaching the shared S3 bucket.
+
+    Some tests build a real ParquetStore against the repo's own data/ directory
+    with sync_to_s3 on, so a save inside a test can upload over an object the
+    live bot shares — data/audit/take_profits.json and trailing_stops.json are
+    written by three tests in test_phase1/test_phase2 this way. Nothing in the
+    suite needs S3 to be real: the tests that exercise the S3 paths inject their
+    own fake client.
+
+    Uploads become no-ops (the local write still happens, so the assertions that
+    depend on it still hold) and building a client fails loudly.
+    """
+    if request.node.get_closest_marker("allow_s3"):
+        return
+
+    from src.ingestion.storage import ParquetStore
+
+    def _skipped_upload(self, _path):
+        """Do nothing — the real method's only effect is the upload."""
+        return None
+
+    def _no_client(self):
+        raise AssertionError(
+            "A test tried to build an S3 client. Tests must not reach the "
+            "shared bucket — inject a fake client, or pass sync_to_s3=False."
+        )
+
+    monkeypatch.setattr(ParquetStore, "_s3_upload", _skipped_upload)
+    monkeypatch.setattr(ParquetStore, "_get_s3", _no_client)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "allow_outbound_notifications: let this test call the notification "
         "senders directly (they are still blocked from the network)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "allow_s3: let this test call ParquetStore's real S3 methods (there is "
+        "no reason to — inject a fake client instead)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "smoke: dashboard smoke tests — run in their own process in CI",
     )
