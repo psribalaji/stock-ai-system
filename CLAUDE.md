@@ -156,6 +156,13 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   leave it unset on the server. `tests/conftest.py` additionally fails any test
   that reaches a sender. Never bypass this to "test a real alert" — a fake kill
   switch in the real channel teaches you to ignore the real one.
+- The activity feed (`data/notifications/YYYY-MM.parquet`) is ONE object shared
+  with S3 and written by more than one machine. `Notifier._log_to_parquet` reads
+  the S3 copy first, merges, dedupes on timestamp+level+message+ticker, then
+  writes and uploads — never append locally and upload over the top, which
+  replaces every row the other writer added. When the S3 copy cannot be read the
+  upload is skipped rather than risked, and the row waits locally for the next
+  write.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 

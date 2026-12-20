@@ -5,6 +5,7 @@ No database required — Parquet files are faster for time-series analytics
 and cost a fraction of RDS.
 """
 from __future__ import annotations
+import io
 import os
 from pathlib import Path
 from datetime import date, datetime
@@ -119,6 +120,64 @@ class ParquetStore:
             logger.debug(f"[S3] Downloaded ← s3://{self._bucket}/{key}")
         except Exception as e:
             logger.debug(f"[S3] Not found in S3 or download failed for {local_path.name}: {e}")
+
+    def s3_read_parquet(self, local_path: Path) -> tuple[pd.DataFrame, str]:
+        """
+        Read the S3 copy of a file into a DataFrame without touching the local one.
+
+        Used by writers that share an object with another machine and must merge
+        rather than overwrite. The status lets the caller tell "there is nothing
+        in S3 yet" (safe to upload) from "S3 could not be read" (NOT safe to
+        upload — uploading would replace rows this process never saw).
+
+        Args:
+            local_path: Local path whose S3 key should be read.
+
+        Returns:
+            (DataFrame, status) where status is one of:
+              "disabled" — S3 sync is off, nothing was read
+              "missing"  — no such object in S3 yet
+              "ok"       — object read into the DataFrame
+              "error"    — S3 was unreachable or the object was unreadable
+            The DataFrame is empty for every status but "ok".
+        """
+        if not self._sync:
+            return pd.DataFrame(), "disabled"
+
+        key = self._s3_key(local_path)
+        try:
+            obj = self._get_s3().get_object(Bucket=self._bucket, Key=key)
+            body = obj["Body"].read()
+        except Exception as e:
+            if self._is_missing_key_error(e):
+                logger.debug(f"[S3] No object yet at s3://{self._bucket}/{key}")
+                return pd.DataFrame(), "missing"
+            logger.warning(f"[S3] Read failed for {key}: {e}")
+            return pd.DataFrame(), "error"
+
+        try:
+            df = pd.read_parquet(io.BytesIO(body), engine="pyarrow")
+        except Exception as e:
+            logger.warning(f"[S3] Could not parse {key}: {e}")
+            return pd.DataFrame(), "error"
+
+        logger.debug(f"[S3] Read {len(df)} rows ← s3://{self._bucket}/{key}")
+        return df, "ok"
+
+    @staticmethod
+    def _is_missing_key_error(exc: Exception) -> bool:
+        """True when an S3 exception means 'the object does not exist'."""
+        code = ""
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            error = response.get("Error") or {}
+            code = str(error.get("Code", ""))
+            if not code:
+                meta = response.get("ResponseMetadata") or {}
+                code = str(meta.get("HTTPStatusCode", ""))
+        return code in {"NoSuchKey", "404", "NoSuchBucket"} or (
+            exc.__class__.__name__ in {"NoSuchKey", "ClientError404"}
+        )
 
     def _s3_sync_dir(self, subdir: str) -> None:
         """Download any files in an S3 prefix that are missing locally."""
