@@ -127,6 +127,88 @@ def _render_signal_explanation(ticker: str) -> None:
         st.write("No actionable signals to score — all strategies returned HOLD.")
 
 
+def _render_shadow_run() -> None:
+    """
+    Render the shadow-run scorecard: how each discovery source's recorded picks
+    actually performed at 5, 10 and 20 trading days, and against the benchmark.
+
+    Read-only — it never places orders or changes the watchlist. Shows how to
+    turn the shadow run on when nothing has been recorded yet.
+    """
+    st.subheader("Shadow Run — Source Scorecard")
+
+    try:
+        from src.config import get_config
+        from src.discovery.shadow_report import ShadowReport, HORIZONS
+
+        disc   = get_config().discovery
+        on     = bool(getattr(disc, "shadow_log_enabled", False))
+        shadow = list(getattr(disc, "shadow_sources", []) or [])
+
+        if on:
+            held = ", ".join(shadow) if shadow else "none"
+            st.caption(f"Recording every screened pick. Held back from trading: {held}.")
+        else:
+            st.caption(
+                "Not recording. Set discovery.shadow_log_enabled true in config.yaml, "
+                "and list sources to hold back in discovery.shadow_sources — e.g. "
+                "[\"earnings\", \"strength\"] to try them without trading them."
+            )
+
+        report = ShadowReport()
+        status = report.status()
+
+        if status["picks"] == 0:
+            st.info("No shadow picks recorded yet.")
+            return
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Picks recorded", status["picks"])
+        c2.metric("Held back from trading", status["held_back"])
+        c3.metric("Scoreable at 20d", status["mature_20d"])
+        st.caption(f"Window: {status['first']} → {status['last']}")
+
+        _, summary = report.build(min_picks=1)
+        if summary.empty:
+            st.info("Nothing scoreable yet — a pick needs about a week of history.")
+            return
+
+        cols = ["source", "picks", "held_back", "avg_score"]
+        for h in HORIZONS:
+            cols += [f"median_{h}", f"win_rate_{h}", f"excess_{h}", f"n_{h}"]
+        have = [c for c in cols if c in summary.columns]
+        table = summary[have].copy()
+
+        for h in HORIZONS:
+            for key, suffix in ((f"median_{h}", "%"), (f"excess_{h}", "%")):
+                if key in table.columns:
+                    table[key] = table[key].apply(
+                        lambda v: f"{v:+.2f}{suffix}" if pd.notna(v) else "—"
+                    )
+            if f"win_rate_{h}" in table.columns:
+                table[f"win_rate_{h}"] = table[f"win_rate_{h}"].apply(
+                    lambda v: f"{v * 100:.0f}%" if pd.notna(v) else "—"
+                )
+
+        rename = {"source": "Source", "picks": "Picks", "held_back": "Held back",
+                  "avg_score": "Avg score"}
+        for h in HORIZONS:
+            rename[f"median_{h}"]   = f"{h}d median"
+            rename[f"win_rate_{h}"] = f"{h}d win"
+            rename[f"excess_{h}"]   = f"{h}d vs bench"
+            rename[f"n_{h}"]        = f"{h}d n"
+
+        st.dataframe(table.rename(columns=rename), use_container_width=True)
+        st.caption(
+            "Median = middle forward return at that horizon, win = share of picks "
+            "positive, vs bench = median return minus the benchmark over the same "
+            "window, n = picks with enough history to score. A source earns trust "
+            "on 'vs bench' staying positive across horizons, not on one good week."
+        )
+    except Exception as exc:
+        st.warning(f"Shadow-run report unavailable: {exc}")
+
+
 def render_discovery_page() -> None:
     """
     Render the Dynamic Universe Discovery dashboard page.
@@ -372,7 +454,14 @@ def render_discovery_page() -> None:
                 )
             st.dataframe(exp_display.reset_index(drop=True), use_container_width=True)
 
-    # ── 5. SCAN CONTROLS ──────────────────────────────────────────────────────
+    st.divider()
+
+    # ── 5. SHADOW RUN SCORECARD ───────────────────────────────────────────────
+    _render_shadow_run()
+
+    st.divider()
+
+    # ── 6. SCAN CONTROLS ──────────────────────────────────────────────────────
     st.subheader("Scan Controls")
     st.caption("Manually trigger a discovery scan to find new trending tickers.")
 
