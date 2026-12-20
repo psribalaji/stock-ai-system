@@ -83,6 +83,41 @@ def storage_module_mismatch() -> Optional[str]:
     return None
 
 
+def broker_module_mismatch() -> Optional[str]:
+    """
+    Check that the loaded AlpacaClient has the reads this dashboard makes.
+
+    Same failure as storage_module_mismatch(), on the other side of the house: a
+    container running new dashboard files against an older src.ingestion in
+    memory still answers get_account() and get_positions(), because those are
+    old — so the page shows a live account value while every newer read raises
+    AttributeError and comes back empty. Caught here, that reads as "reboot the
+    app"; uncaught, it reads as "the broker has no record of your deposits",
+    which is a different thing entirely and sends the reader hunting at Alpaca.
+
+    Returns:
+        A short message to show the user, or None when the two agree.
+    """
+    try:
+        import importlib
+        module = importlib.import_module("src.ingestion.alpaca_client")
+        client = getattr(module, "AlpacaClient")
+    except Exception as exc:  # ImportError and anything else at import time
+        return f"Could not load the market-data module ({exc}). Reboot the app."
+
+    missing = [
+        name for name in ("get_portfolio_history", "get_funding_history")
+        if not hasattr(client, name)
+    ]
+    if missing:
+        return (
+            "The loaded market-data module is older than this dashboard "
+            f"(no {', '.join(missing)}). Reboot the app to pick up the "
+            "current code."
+        )
+    return None
+
+
 def get_store():
     """A ParquetStore that re-checks S3 before each read."""
     from src.config import get_config

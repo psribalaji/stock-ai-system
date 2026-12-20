@@ -264,14 +264,45 @@ def _load_account() -> dict:
         return {}
 
 
+def _failed(exc: Exception) -> pd.DataFrame:
+    """
+    An empty frame that says why it is empty.
+
+    A loader that swallows an exception and returns a bare frame turns every
+    failure into "the broker has nothing to report" — the one answer that sends
+    the reader looking in the wrong place. The frames the client returns carry a
+    status; the ones these loaders invent must carry one too.
+    """
+    frame = pd.DataFrame()
+    frame.attrs["status"] = "error"
+    frame.attrs["reason"] = str(exc)[:200] or exc.__class__.__name__
+    return frame
+
+
+def _status_of(frame: pd.DataFrame) -> tuple[str, Optional[str]]:
+    """The read status and reason a result frame carries."""
+    attrs = getattr(frame, "attrs", {}) or {}
+    status = attrs.get("status") or ("ok" if not frame.empty else "unknown")
+    return status, attrs.get("reason")
+
+
 @st.cache_data(ttl=900, show_spinner=False)
-def _load_funding() -> pd.DataFrame:
-    """Deposits and withdrawals. Rarely changes, so cached for longer."""
+def _load_funding() -> tuple[pd.DataFrame, str, Optional[str]]:
+    """
+    Deposits and withdrawals. Rarely changes, so cached for longer.
+
+    Returns the frame with its status and reason beside it, rather than relying
+    on DataFrame.attrs alone: attrs go through Streamlit's cache today, but the
+    difference between "no deposits" and "the call failed" is too important to
+    rest on that.
+    """
     try:
         from src.ingestion.alpaca_client import AlpacaClient
-        return AlpacaClient().get_funding_history()
-    except Exception:
-        return pd.DataFrame()
+        frame = AlpacaClient().get_funding_history()
+    except Exception as exc:
+        frame = _failed(exc)
+    status, reason = _status_of(frame)
+    return frame, status, reason
 
 
 # Extra days fetched before a window, so there is a day to measure from. A
@@ -281,7 +312,7 @@ _BASELINE_LOOKBACK_DAYS = 10
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_history(start, end) -> pd.DataFrame:
+def _load_history(start, end) -> tuple[pd.DataFrame, str, Optional[str]]:
     """
     Account equity over time, reaching a little before the window.
 
@@ -289,6 +320,9 @@ def _load_history(start, end) -> pd.DataFrame:
     window itself, so they never appear in the figures or the chart. Without
     them a window that opens after a quiet stretch has nothing to open against
     and reads as no change at all.
+
+    Returns the frame with its status and reason beside it, as _load_funding()
+    does, so an unreachable broker never reads as an account with no history.
     """
     try:
         from datetime import timedelta as _timedelta
@@ -296,14 +330,17 @@ def _load_history(start, end) -> pd.DataFrame:
         from src.ingestion.alpaca_client import AlpacaClient
         client = AlpacaClient()
         if start is None:
-            return client.get_portfolio_history(period="all", timeframe="1D")
-        return client.get_portfolio_history(
-            start=start - _timedelta(days=_BASELINE_LOOKBACK_DAYS),
-            end=end,
-            timeframe="1D",
-        )
-    except Exception:
-        return pd.DataFrame()
+            frame = client.get_portfolio_history(period="all", timeframe="1D")
+        else:
+            frame = client.get_portfolio_history(
+                start=start - _timedelta(days=_BASELINE_LOOKBACK_DAYS),
+                end=end,
+                timeframe="1D",
+            )
+    except Exception as exc:
+        frame = _failed(exc)
+    status, reason = _status_of(frame)
+    return frame, status, reason
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -522,7 +559,39 @@ def _fmt_signed_money(value: Optional[float]) -> str:
     return f"{'+' if value >= 0 else '−'}${abs(value):,.2f}"
 
 
-def money_lines(summary: dict) -> list[str]:
+def source_problem(
+    status: Optional[str],
+    reason: Optional[str],
+    asked_for: str,
+    nothing_there: str,
+) -> str:
+    """
+    Why a broker read came back with nothing, in words.
+
+    Args:
+        status:        The read status the frame carried — "error", "empty", or
+                       anything else, which means nobody said.
+        reason:        The API's own message, when there was one.
+        asked_for:     What was requested, e.g. "the funding history".
+        nothing_there: What to say when the broker answered with nothing, which
+                       is not a failure and must not be worded like one.
+
+    Returns:
+        A clause that can be dropped into a sentence after "because".
+    """
+    if status == "error":
+        tail = f" ({reason})" if reason else ""
+        return f"the broker refused the request for {asked_for}{tail}"
+    if status == "empty":
+        return nothing_there
+    return f"{asked_for} could not be read"
+
+
+def money_lines(
+    summary: dict,
+    history_status: Optional[str] = None,
+    history_reason: Optional[str] = None,
+) -> list[str]:
     """
     The sentences under the money figures, in order.
 
@@ -530,7 +599,11 @@ def money_lines(summary: dict) -> list[str]:
     the numbers mean, and a wrong one is worse than no line at all.
 
     Args:
-        summary: A dashboard.money.summarise() result.
+        summary:        A dashboard.money.summarise() result.
+        history_status: Read status of the equity history, when it was needed —
+                        "ok", "empty", "error". Used to say why a figure had to
+                        fall back, so the reader is not left guessing.
+        history_reason: The API's own message for that read, if any.
 
     Returns:
         Captions to show, in order. Empty when there is nothing to add.
@@ -539,6 +612,11 @@ def money_lines(summary: dict) -> list[str]:
 
     since = summary.get("funded_since")
     status = summary.get("funding_status")
+    basis = summary.get("invested_basis")
+    deposits_why = source_problem(
+        status, summary.get("funding_reason"), "the funding history",
+        "the broker records no deposits for this account",
+    )
 
     if summary.get("invested") is None:
         if status == "error":
@@ -554,20 +632,30 @@ def money_lines(summary: dict) -> list[str]:
                 "The broker records no deposits for this account, so “paid in” "
                 "and the overall result are unavailable. Everything else is live."
             )
-    elif summary.get("invested_is_estimate"):
-        why = ("the broker refused the request for the funding history"
-               if status == "error" else
-               "the broker records no deposits for this account")
+    elif basis == "history":
         lines.append(
             f"“Paid in” is estimated from the first value the account was ever "
-            f"recorded at, because {why}. Later deposits would not be counted, "
-            "so treat the overall result as approximate."
+            f"recorded at, because {deposits_why}. Later deposits would not be "
+            "counted, so treat the overall result as approximate."
+        )
+    elif basis == "holdings":
+        history_why = source_problem(
+            history_status, history_reason, "the equity history",
+            "the broker has no equity history for this account",
+        )
+        lines.append(
+            f"“Paid in” is a rough estimate — cash plus what the open positions "
+            f"cost — because {deposits_why}, and {history_why}. It counts every "
+            "closed trade as break-even, so the result beside it is really just "
+            "what the open positions are up or down."
         )
     elif since:
         lines.append(f"Paid in since {since}.")
 
     realized = summary.get("realized")
-    if realized is not None:
+    # On the holdings estimate the banked figure is zero by construction, and
+    # saying "nothing is banked" would be reporting the assumption as a finding.
+    if realized is not None and basis != "holdings":
         lines.append(
             f"Of that result, {_fmt_signed_money(realized)} is banked — closed "
             "trades, fees and anything else that moved cash — and "
@@ -598,9 +686,25 @@ def money_lines(summary: dict) -> list[str]:
     return lines
 
 
+# What to add to a figure's label when it did not come from the broker's own
+# deposit records, keyed by dashboard.money.summarise()'s invested_basis.
+_ESTIMATE_SUFFIX = {"history": " (estimated)", "holdings": " (rough estimate)"}
+
+
+def _broker_module_warning() -> Optional[str]:
+    """The stale-module warning, or None. Never raises — it is a warning."""
+    try:
+        from dashboard.data_access import broker_module_mismatch
+        return broker_module_mismatch()
+    except Exception:
+        return None
+
+
 def _render_money(open_now: bool) -> None:
     """The money section: paid in, what it is worth now, and the difference."""
-    from dashboard.money import net_deposits, paid_in_estimate, summarise
+    from dashboard.money import (
+        net_deposits, paid_in_estimate, paid_in_from_holdings, summarise,
+    )
 
     account = _load_account()
     if not account:
@@ -610,32 +714,50 @@ def _render_money(open_now: bool) -> None:
         )
         return
 
-    funding = _load_funding()
+    # New dashboard code against an older src in memory answers get_account()
+    # and goes quiet on everything newer. Say so here, where the quiet shows up.
+    stale = _broker_module_warning()
+    if stale:
+        st.warning(stale)
+
+    positions = _load_positions()
+    funding, funding_status, funding_reason = _load_funding()
+    funding.attrs["status"] = funding_status
+    funding.attrs["reason"] = funding_reason
     deposits = net_deposits(funding)
 
     # "Paid in" is the figure the reader cares about most, and it is the only
     # one that needs its own call. When that call cannot be made — a key without
     # permission for account activities, an account the broker records no
-    # deposits for — fall back to the equity history rather than showing a dash.
+    # deposits for — fall back to the equity history, and then to the holdings,
+    # rather than showing a dash beside a live account value. Each step is
+    # weaker than the last and the caption underneath says which one answered.
     estimate = None
+    last_resort = None
+    history_status = history_reason = None
     if deposits["net"] is None:
-        estimate = paid_in_estimate(_load_history(None, None))
+        history, history_status, history_reason = _load_history(None, None)
+        estimate = paid_in_estimate(history)
+        if estimate is None:
+            last_resort = paid_in_from_holdings(account, positions)
 
     summary = summarise(
         account,
-        _load_positions(),
+        positions,
         funding=funding,
         market_open=open_now,
         benchmark_pct=_load_benchmark_pct(deposits["since"], BENCHMARK),
         benchmark_name=BENCHMARK,
         invested_estimate=estimate,
+        invested_last_resort=last_resort,
     )
 
     st.subheader("Your money")
 
+    basis = summary.get("invested_basis")
     row1 = st.columns(3)
     row1[0].metric(
-        "Paid in" + (" (estimated)" if summary.get("invested_is_estimate") else ""),
+        "Paid in" + _ESTIMATE_SUFFIX.get(basis, ""),
         _fmt_money(summary["invested"]),
         help="Deposits minus withdrawals — your own money, not the system's.",
     )
@@ -650,10 +772,15 @@ def _render_money(open_now: bool) -> None:
     )
     pnl_pct = summary["pnl_pct"]
     row1[2].metric(
-        "Profit / loss",
+        "Profit / loss" + _ESTIMATE_SUFFIX.get(basis, ""),
         _fmt_signed_money(summary["pnl"]),
         delta=None if pnl_pct is None else f"{pnl_pct:+.1f}% all time",
-        help="What it is worth now, less what you paid in.",
+        help=(
+            "What it is worth now, less what you paid in."
+            if basis == "funding" else
+            "What it is worth now, less the figure beside it — which is itself "
+            "an estimate, so read this as one too."
+        ),
     )
 
     row2 = st.columns(3)
@@ -675,7 +802,7 @@ def _render_money(open_now: bool) -> None:
         help="Profit or loss on positions still open, against what they cost.",
     )
 
-    for line in money_lines(summary):
+    for line in money_lines(summary, history_status, history_reason):
         st.caption(line)
 
     _render_period(funding)
@@ -733,12 +860,21 @@ def _render_period(funding: pd.DataFrame) -> None:
         st.caption("Pick both dates to see the result for that window.")
         return
 
-    window = window_performance(_load_history(start, end), funding, start, end)
+    history, status, reason = _load_history(start, end)
+    window = window_performance(history, funding, start, end)
     if window["closed"] is None:
-        st.caption(
-            "The broker has no equity history for this window yet — try a "
-            "longer one."
-        )
+        if status == "error":
+            tail = f" ({reason})" if reason else ""
+            st.caption(
+                "The broker refused the request for the equity history"
+                f"{tail}, so there is no result for this window. The figures "
+                "above are live."
+            )
+        else:
+            st.caption(
+                "The broker has no equity history for this window yet — try a "
+                "longer one."
+            )
         return
 
     bench = _load_benchmark_window_pct(start, end, BENCHMARK)

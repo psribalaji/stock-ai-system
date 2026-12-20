@@ -203,16 +203,37 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   formats. It rests on one identity — account value = money paid in + realised
   result + unrealised result — so "realised" is derived, and absorbs fees and
   dividends; it is labelled "banked", never presented as a clean trading
-  result. "Paid in" comes from the broker's funding history
-  (`AlpacaClient.get_funding_history()`, CSD/CSW/JNLC); when that cannot be
-  read, the page falls back to `money.paid_in_estimate()` — the first value the
-  account was ever recorded at — and labels the figure an estimate. The client
-  marks the funding frame `status` ok/empty/error (with `reason`) in
-  `DataFrame.attrs`, because "the broker refused" and "this account has no
-  deposit records" need different words, and a paper account is the second. A day's change is shown only while the market is
+  result. "Paid in" has three sources, strongest first, and `summarise()`
+  reports which one answered as `invested_basis` so the page can caveat the
+  figure in words:
+  - `funding` — the broker's own records (`AlpacaClient.get_funding_history()`,
+    CSD/CSW/JNLC). Asked for in one request; when that returns nothing, each
+    type is asked for again on its own path (`/account/activities/CSD`) before
+    the account is called unfunded.
+  - `history` — `money.paid_in_estimate()`, the first value the account was ever
+    recorded at. Misses later deposits, so it is labelled "(estimated)".
+  - `holdings` — `money.paid_in_from_holdings()`, cash plus cost basis. Needs no
+    history at all, but counts closed trades as break-even, so what it leaves is
+    only the open result; labelled "(rough estimate)" and the caption says so.
+  A dash beside a live account value tells the reader less than an openly rough
+  figure does, which is why the chain exists — but a figure that is not from the
+  deposit records never appears without its caveat.
+  A day's change is shown only while the market is
   open: a bare `+0` on a Sunday reads as a flat day instead of no day at all.
   No real amounts belong in code, comments, tests, commits or PR text — the
   repo is public.
+- A broker read the dashboard is allowed to survive without must say why it is
+  empty, never just be empty. `get_funding_history` and `get_portfolio_history`
+  mark every frame `status` ok/empty/error (with `reason`) in `DataFrame.attrs`,
+  and `dashboard.views.today`'s loaders mark their own `except` the same way and
+  return the status beside the frame, not only in `attrs`. Without this an
+  exception, an older `src` in memory and a genuinely unfunded account all
+  render as "the broker records no deposits for this account" — the one wording
+  that sends the reader to Alpaca to look for a fault that is on this side.
+  `dashboard.data_access.broker_module_mismatch()` catches the stale-module case
+  by name, as `storage_module_mismatch()` does for storage: an older client
+  still answers `get_account()`, so the page shows live equity while every newer
+  read comes back empty.
 - A result "over a period" takes out any deposit or withdrawal dated inside the
   window (`money.flows_between`), or new money reads as profit. Two rules hold
   it together, and breaking either produces a plausible wrong number:
