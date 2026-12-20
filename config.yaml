@@ -217,15 +217,29 @@ discovery:
     - stocks
     - stockmarket
   news_lookback_hours:  48
-  auto_approve:         true    # Safe: screener filters + confidence gate + all risk rules still apply
+  auto_approve:         true    # Screener filters + confidence gate + all risk rules still apply
+
+  # ── Hybrid approval gate ────────────────────────────────────────
+  # With auto_approve true, a discovered name is auto-approved only if its
+  # discovery score (raw source signal x source weight, see source_weights
+  # below) reaches this cutoff. Anything weaker is parked as a CANDIDATE and
+  # waits for a human to click Approve on the dashboard's Discovery page.
+  # This is the DISCOVERY score, not trade confidence: signals.min_confidence
+  # still gates every order, for auto- and hand-approved names alike.
+  # 7.5 = the lowest score an earnings beat at earnings_min_surprise_pct can
+  # reach (5.0 x 1.5), so fundamental evidence clears the bar on its own while
+  # ordinary chatter does not (a reddit name needs a ~15x mention spike).
+  # Lower it as the bot earns trust; 0.0 auto-approves everything.
+  auto_approve_min_score: 7.5
 
   # ── Earnings momentum (Finnhub) — OFF by default ────────────────
   # Surfaces tickers that beat EPS estimates in the lookback window, ranked by
   # surprise size and confirmed where possible by an improving analyst
   # recommendation mix. One calendar call per scan plus at most
   # earnings_max_enrich_calls recommendation calls, to stay inside the free tier.
-  # Turn on deliberately: with auto_approve true, anything surfaced here can
-  # reach the signal pipeline without a human clicking Approve.
+  # Scores 7.5 and up (a 5% beat), so a qualifying beat clears
+  # auto_approve_min_score on its own and enters the pipeline without a human
+  # clicking Approve. Turn on deliberately.
   earnings_scanner_enabled:    false
   earnings_lookback_days:      7
   earnings_min_surprise_pct:   5.0

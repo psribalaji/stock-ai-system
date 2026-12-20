@@ -228,7 +228,7 @@ Dashboard: dashboard/pages/discovery.py
 Tests: tests/test_discovery.py
 
 Purpose: Automatically surface trending stocks NOT in the predefined universe.
-Flow: TrendScanner → StockScreener → UniverseManager → human approval → signal pipeline
+Flow: TrendScanner → StockScreener → UniverseManager → approval gate → signal pipeline
 
 Sources, in ranking order (discovery.source_weights; highest first):
 - earnings (1.5) — recent EPS beats via Finnhub, confirmed where possible by an
@@ -243,12 +243,25 @@ Sources, in ranking order (discovery.source_weights; highest first):
 - reddit (0.5) — ApeWisdom mention spikes. Deliberately the lowest-weighted
   source: a small extra signal, never on its own a reason to buy.
 
+Approval is a hybrid gate (UniverseManager._should_auto_approve), not all-or-nothing:
+- discovery.auto_approve false → every discovered ticker waits for a human to
+  click Approve in the dashboard. This is the default in src/config.py.
+- discovery.auto_approve true (what config.yaml sets) → a ticker is approved
+  automatically only if its discovery_score reaches
+  discovery.auto_approve_min_score (currently 7.5). Anything weaker is stored
+  as CANDIDATE and waits for a human, with the score shown on the dashboard so
+  it is clear why. A parked candidate that later re-trends above the cutoff is
+  promoted to APPROVED on that scan.
+- The cutoff is on the DISCOVERY score (raw source signal × source weight), not
+  on trade confidence. 7.5 is the lowest an earnings beat at
+  earnings_min_surprise_pct can score (5.0 × 1.5), so fundamental evidence
+  clears it unaided while chatter needs roughly a 15x mention spike.
+- Lower the cutoff as the bot earns trust; auto_approve_min_score 0.0 restores
+  approve-everything behaviour, and auto_approve false restores approve-nothing.
+
 Key rules:
-- auto_approve is ALWAYS False — human clicks Approve in dashboard before any ticker trades
-  (NOTE: config.yaml currently sets this to true, contradicting this rule and the
-  False default in src/config.py. Unresolved — do not enable a new discovery
-  source without checking which behaviour is actually wanted.)
-- Approved tickers enter signal pipeline but still need confidence >= 0.60 to generate orders
+- Auto-approval never skips the rest of the pipeline: approved tickers still
+  need confidence >= 0.60 to generate orders
 - All existing RiskManager rules apply to dynamically approved tickers
 - Reddit scanning degrades gracefully if PRAW not installed (logs warning, returns [])
 - Never modify config.yaml automatically — approved tickers stored in data/discovery/watchlist.parquet

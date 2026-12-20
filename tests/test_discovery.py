@@ -39,8 +39,17 @@ def _make_trending(
     )
 
 
-def _make_screened(ticker: str = "ZXYZ", passed: bool = True) -> "ScreenedTicker":
+def _make_screened(
+    ticker: str = "ZXYZ",
+    passed: bool = True,
+    mention_spike: float = 5.0,
+    sources: list[str] | None = None,
+    discovery_score: float | None = None,
+) -> "ScreenedTicker":
     from src.discovery.stock_screener import ScreenedTicker
+    tt = _make_trending(ticker, mention_spike=mention_spike, sources=sources)
+    if discovery_score is not None:
+        tt.discovery_score = discovery_score
     return ScreenedTicker(
         ticker         = ticker,
         company_name   = f"{ticker} Corp",
@@ -50,7 +59,7 @@ def _make_screened(ticker: str = "ZXYZ", passed: bool = True) -> "ScreenedTicker
         latest_price   = 100.0,
         passed         = passed,
         fail_reasons   = [] if passed else ["Low market cap"],
-        trending_data  = _make_trending(ticker),
+        trending_data  = tt,
     )
 
 
@@ -894,3 +903,198 @@ class TestPriceStrengthScanner:
         s = TrendScanner.__new__(TrendScanner); s.config = cfg
         with patch("src.ingestion.storage.ParquetStore", side_effect=RuntimeError("boom")):
             assert s._scan_price_strength() == []
+
+
+# ── TestApprovalGate ──────────────────────────────────────────────────────────
+#
+# Hybrid approval: with auto_approve on, only candidates whose discovery score
+# reaches discovery.auto_approve_min_score skip human approval. Everything
+# weaker is parked as CANDIDATE for the dashboard queue.
+
+def _manager(tmp_path: Path, **kwargs):
+    from src.discovery.universe_manager import UniverseManager
+    kwargs.setdefault("auto_approve", True)
+    kwargs.setdefault("auto_approve_min_score", 7.5)
+    return UniverseManager(base_path=str(tmp_path), sync_to_s3=False, **kwargs)
+
+
+def _status_of(manager, ticker: str) -> str:
+    df = manager.get_watchlist()
+    return df.loc[df["ticker"] == ticker, "status"].iloc[-1]
+
+
+class TestApprovalGate:
+
+    def test_high_score_is_auto_approved(self, tmp_path: Path):
+        """A candidate at or above the cutoff skips human approval."""
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("HIGH", discovery_score=30.0)])
+
+        assert _status_of(manager, "HIGH") == STATUS_APPROVED
+        assert "HIGH" in manager.get_tradeable_universe()
+
+    def test_low_score_waits_for_human(self, tmp_path: Path):
+        """A candidate below the cutoff is parked for dashboard approval."""
+        from src.discovery.universe_manager import STATUS_CANDIDATE
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("LOW", discovery_score=2.0)])
+
+        assert _status_of(manager, "LOW") == STATUS_CANDIDATE
+        assert "LOW" not in manager.get_tradeable_universe()
+
+    def test_score_exactly_at_cutoff_is_approved(self, tmp_path: Path):
+        """The cutoff is inclusive — a score equal to it auto-approves."""
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("EDGE", discovery_score=7.5)])
+
+        assert _status_of(manager, "EDGE") == STATUS_APPROVED
+
+    def test_auto_approve_off_ignores_the_cutoff(self, tmp_path: Path):
+        """With auto_approve false even a huge score waits for a human."""
+        from src.discovery.universe_manager import STATUS_CANDIDATE
+
+        manager = _manager(tmp_path, auto_approve=False)
+        manager.add_candidates([_make_screened("BIG", discovery_score=99.0)])
+
+        assert _status_of(manager, "BIG") == STATUS_CANDIDATE
+
+    def test_zero_cutoff_approves_everything(self, tmp_path: Path):
+        """auto_approve_min_score 0.0 restores approve-everything behaviour."""
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        manager = _manager(tmp_path, auto_approve_min_score=0.0)
+        manager.add_candidates([_make_screened("TINY", discovery_score=0.1)])
+
+        assert _status_of(manager, "TINY") == STATUS_APPROVED
+
+    def test_score_is_persisted(self, tmp_path: Path):
+        """The score that drove the decision is stored for the dashboard."""
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("SAVE", discovery_score=12.25)])
+
+        df = manager.get_watchlist()
+        assert float(df.loc[df["ticker"] == "SAVE", "discovery_score"].iloc[-1]) == 12.25
+
+    def test_earnings_beat_clears_the_default_cutoff(self, tmp_path: Path):
+        """The weakest qualifying earnings beat auto-approves by design."""
+        from src.config import DiscoveryConfig
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        disc = DiscoveryConfig()
+        # Minimum surprise that the scanner reports, at the earnings weight.
+        weakest_beat = disc.earnings_min_surprise_pct * disc.source_weights["earnings"]
+        assert weakest_beat >= disc.auto_approve_min_score
+
+        manager = _manager(tmp_path, auto_approve_min_score=disc.auto_approve_min_score)
+        manager.add_candidates([
+            _make_screened("BEAT", mention_spike=disc.earnings_min_surprise_pct,
+                           sources=["earnings"]),
+        ])
+        assert _status_of(manager, "BEAT") == STATUS_APPROVED
+
+    def test_typical_reddit_chatter_does_not_clear_the_default_cutoff(self, tmp_path: Path):
+        """A median-sized reddit spike is parked for review, not auto-approved."""
+        from src.config import DiscoveryConfig
+        from src.discovery.universe_manager import STATUS_CANDIDATE
+
+        disc = DiscoveryConfig()
+        manager = _manager(tmp_path, auto_approve_min_score=disc.auto_approve_min_score)
+        # ~7x is the historical median reddit spike; x0.5 keeps it under 7.5.
+        manager.add_candidates([_make_screened("CHAT", mention_spike=7.0, sources=["reddit"])])
+
+        assert _status_of(manager, "CHAT") == STATUS_CANDIDATE
+
+    def test_score_falls_back_to_spike_times_weight(self, tmp_path: Path):
+        """Without a precomputed score, spike x source weight is used."""
+        from src.discovery.universe_manager import STATUS_APPROVED, STATUS_CANDIDATE
+
+        manager = _manager(tmp_path, auto_approve_min_score=7.5)
+        # reddit weight 0.5: 20x clears the cutoff, 10x does not.
+        manager.add_candidates([
+            _make_screened("LOUD", mention_spike=20.0, sources=["reddit"]),
+            _make_screened("MEEK", mention_spike=10.0, sources=["reddit"]),
+        ])
+
+        assert _status_of(manager, "LOUD") == STATUS_APPROVED
+        assert _status_of(manager, "MEEK") == STATUS_CANDIDATE
+
+    def test_mixed_sources_score_on_the_strongest(self, tmp_path: Path):
+        """A reddit tag cannot pull a strength candidate below the cutoff."""
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        manager = _manager(tmp_path, auto_approve_min_score=7.5)
+        # 6.0 x reddit(0.5) = 3.0 would be parked; x strength(1.4) = 8.4 approves.
+        manager.add_candidates([
+            _make_screened("MIX", mention_spike=6.0, sources=["reddit", "strength"]),
+        ])
+
+        assert _status_of(manager, "MIX") == STATUS_APPROVED
+
+    def test_parked_candidate_is_promoted_when_it_re_trends_higher(self, tmp_path: Path):
+        """A pending name that later clears the cutoff is approved on re-scan."""
+        from src.discovery.universe_manager import STATUS_APPROVED, STATUS_CANDIDATE
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("RISE", discovery_score=2.0)])
+        assert _status_of(manager, "RISE") == STATUS_CANDIDATE
+
+        manager.add_candidates([_make_screened("RISE", discovery_score=20.0)])
+        assert _status_of(manager, "RISE") == STATUS_APPROVED
+        assert "RISE" in manager.get_tradeable_universe()
+
+    def test_parked_candidate_stays_parked_while_still_weak(self, tmp_path: Path):
+        """Re-trending below the cutoff refreshes the row but does not approve."""
+        from src.discovery.universe_manager import STATUS_CANDIDATE
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("SAME", discovery_score=2.0)])
+        manager.add_candidates([_make_screened("SAME", discovery_score=5.0)])
+
+        assert _status_of(manager, "SAME") == STATUS_CANDIDATE
+        df = manager.get_watchlist()
+        assert float(df.loc[df["ticker"] == "SAME", "discovery_score"].iloc[-1]) == 5.0
+
+    def test_ignored_ticker_is_never_auto_approved(self, tmp_path: Path):
+        """An explicit human 'no' outranks any score."""
+        from src.discovery.universe_manager import STATUS_IGNORED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("NOPE", discovery_score=2.0)])
+        manager.ignore("NOPE")
+
+        manager.add_candidates([_make_screened("NOPE", discovery_score=99.0)])
+        assert _status_of(manager, "NOPE") == STATUS_IGNORED
+        assert "NOPE" not in manager.get_tradeable_universe()
+
+    def test_failed_screen_is_never_approved(self, tmp_path: Path):
+        """Screener failures are dropped before the approval gate is reached."""
+        manager = _manager(tmp_path)
+        added   = manager.add_candidates([_make_screened("BAD", passed=False,
+                                                         discovery_score=99.0)])
+
+        assert added == 0
+        assert manager.get_watchlist().empty
+
+    def test_cutoff_defaults_to_config(self, tmp_path: Path):
+        """Omitting the argument reads discovery.auto_approve_min_score."""
+        from src.config import get_config
+        from src.discovery.universe_manager import UniverseManager
+
+        manager = UniverseManager(base_path=str(tmp_path), sync_to_s3=False)
+        assert manager._auto_approve_min_score == get_config().discovery.auto_approve_min_score
+
+    def test_human_approve_still_works_for_parked_names(self, tmp_path: Path):
+        """The dashboard's Approve button promotes a parked candidate."""
+        from src.discovery.universe_manager import STATUS_APPROVED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("WAIT", discovery_score=1.0)])
+
+        assert manager.approve("WAIT") is True
+        assert _status_of(manager, "WAIT") == STATUS_APPROVED
+        assert "WAIT" in manager.get_tradeable_universe()
