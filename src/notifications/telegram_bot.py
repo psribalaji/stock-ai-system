@@ -55,6 +55,14 @@ class TelegramBot:
         if not self.is_configured:
             logger.info("[TelegramBot] Not configured — skipping")
             return
+
+        # A test or dev run must not poll the live chat and act on its commands.
+        from src.notifications import suppression_reason
+        reason = suppression_reason()
+        if reason is not None:
+            logger.info(f"[TelegramBot] Not polling — {reason}")
+            return
+
         self._running = True
         thread = threading.Thread(target=self._poll_loop, daemon=True)
         thread.start()
@@ -387,6 +395,13 @@ class TelegramBot:
     # ── Send helper ───────────────────────────────────────────────
 
     def _send(self, text: str) -> None:
+        # Never let a test run or a dev machine answer in the live chat.
+        from src.notifications import suppression_reason
+        reason = suppression_reason()
+        if reason is not None:
+            logger.debug(f"[TelegramBot] Not sent — {reason}")
+            return
+
         try:
             import httpx
             url = f"https://api.telegram.org/bot{self._token}/sendMessage"
