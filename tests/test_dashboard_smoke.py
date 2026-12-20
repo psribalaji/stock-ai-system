@@ -6,7 +6,7 @@ The hosted dashboard went down after a release with an ImportError raised at
 app import: the page was correct on main, but nothing in the suite ever imported
 app.py, so no test could have caught it. This renders the real app through
 Streamlit's own test harness and fails on any uncaught exception, on the sidebar
-and on all 18 pages.
+and on every (page, section) pair the menu can reach.
 
 Everything outside the process is stubbed: S3, Alpaca, Finnhub, Anthropic and
 the notification senders. A socket guard records any attempt to open a network
@@ -18,7 +18,6 @@ the way Streamlit Cloud imports it.
 """
 from __future__ import annotations
 
-import re
 import socket
 import sys
 from datetime import datetime, timedelta, timezone
@@ -206,11 +205,32 @@ def app(monkeypatch, tmp_path, connections):
 
 
 def _sidebar_pages() -> list[str]:
-    """Every page the sidebar can reach, as app.py registers them."""
-    source = _APP.read_text()
-    pages = re.findall(r"_nav\(\s*\"[^\"]*\",\s*\"([^\"]+)\"\s*\)", source)
-    assert pages, "no _nav() entries found — did the sidebar change shape?"
-    return pages
+    """Every page the sidebar can reach, as the page map registers them."""
+    from dashboard.page_map import PAGES
+
+    assert PAGES, "the page map is empty — did the sidebar change shape?"
+    return list(PAGES)
+
+
+def _menu_sections() -> list[tuple[str, str]]:
+    """
+    Every (page, section) pair, so each view is still rendered by CI.
+
+    Read from dashboard/page_map.py rather than scraped from app.py: a section
+    added to the map is covered here without anyone remembering to add it.
+    """
+    from dashboard.page_map import all_sections
+
+    pairs = all_sections()
+    assert len(pairs) >= len(_sidebar_pages()), "the page map lost its sections"
+    return pairs
+
+
+def _legacy_names() -> list[str]:
+    """The old menu names, which bookmarks and open tabs still carry."""
+    from dashboard.page_map import LEGACY_PAGES
+
+    return sorted(LEGACY_PAGES)
 
 
 def _describe(at) -> str:
@@ -244,9 +264,29 @@ class TestDashboardStarts:
 
 class TestEveryPageRenders:
 
-    @pytest.mark.parametrize("page", _sidebar_pages())
-    def test_page_renders_without_an_exception(self, app, connections, page):
+    @pytest.mark.parametrize("page,section", _menu_sections(),
+                             ids=[f"{p}-{s}" for p, s in _menu_sections()])
+    def test_section_renders_without_an_exception(self, app, connections, page, section):
+        from dashboard.page_map import section_key
+
         app.session_state["page"] = page
+        app.session_state[section_key(page)] = section
         at = app.run()
-        assert not at.exception, f"{page} raised:\n{_describe(at)}"
-        assert connections == [], f"{page} opened a connection: {connections}"
+        assert not at.exception, f"{page} › {section} raised:\n{_describe(at)}"
+        assert connections == [], f"{page} › {section} opened a connection: {connections}"
+
+    @pytest.mark.parametrize("legacy", _legacy_names())
+    def test_an_old_page_name_still_lands_somewhere(self, app, connections, legacy):
+        """A browser tab left open across the merge must not render nothing."""
+        from dashboard.page_map import LEGACY_PAGES
+
+        app.session_state["page"] = legacy
+        at = app.run()
+        assert not at.exception, f"{legacy} raised:\n{_describe(at)}"
+        assert connections == [], f"{legacy} opened a connection: {connections}"
+
+        # It lands on the section that now holds it, not merely on some page.
+        page, section = LEGACY_PAGES[legacy]
+        assert at.session_state["page"] == page
+        captions = " ".join(c.value for c in at.caption)
+        assert f"{page} › {section}" in captions, captions
