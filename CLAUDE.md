@@ -198,6 +198,18 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   still lands somewhere. Sections are a picker, not `st.tabs`: tabs build every
   tab's contents on each run, which here would mean one page load fetching
   positions, audit history, drift reports and sentiment at once.
+- The money figures on Today come from `dashboard/money.py`, which does the
+  arithmetic on plain numbers and calls nothing: callers fetch, the page
+  formats. It rests on one identity — account value = money paid in + realised
+  result + unrealised result — so "realised" is derived, and absorbs fees and
+  dividends; it is labelled "banked", never presented as a clean trading
+  result. "Paid in" comes from the broker's funding history
+  (`AlpacaClient.get_funding_history()`, CSD/CSW/JNLC); when that cannot be
+  read, every figure derived from it is `None` and the page says so rather than
+  showing a result of nothing. A day's change is shown only while the market is
+  open: a bare `+0` on a Sunday reads as a flat day instead of no day at all.
+  No real amounts belong in code, comments, tests, commits or PR text — the
+  repo is public.
 - `dashboard/views/today.py` is the dashboard's home screen and the default
   page. It only reads, and it stays cheap: the shadow-run line counts recorded
   picks and never scores them, because scoring fetches price history and this is

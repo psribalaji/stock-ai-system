@@ -77,9 +77,62 @@ class AlpacaClient:
             "cash":            float(account.cash),
             "buying_power":    float(account.buying_power),
             "equity":          float(account.equity),
+            # Yesterday's closing equity — the only way to say what today did.
+            "last_equity":     float(account.last_equity or account.equity),
             "daytrade_count":  account.daytrade_count,
             "trading_blocked": account.trading_blocked,
         }
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=8))
+    def get_funding_history(self, max_pages: int = 10) -> pd.DataFrame:
+        """
+        Cash paid into and taken out of the account.
+
+        Needed to answer "how much of this is mine and how much did the system
+        make": account equity alone cannot tell the two apart. alpaca-py has no
+        model for the activities endpoint, so this calls it directly. Read-only.
+
+        Args:
+            max_pages: Page limit, so a long history cannot loop forever.
+
+        Returns:
+            DataFrame with date, activity_type, net_amount (positive in, negative
+            out) and description, oldest first. Empty when the account has never
+            been funded or the call fails.
+        """
+        # CSD/CSW are cash deposits and withdrawals; JNLC is a cash journal,
+        # which is how some accounts are funded.
+        types = "CSD,CSW,JNLC"
+        rows: list[dict] = []
+        page_token: Optional[str] = None
+
+        try:
+            for _ in range(max_pages):
+                params: dict = {"activity_types": types, "page_size": 100}
+                if page_token:
+                    params["page_token"] = page_token
+                page = self._trading_client.get("/account/activities", params)
+                if not page:
+                    break
+                for item in page:
+                    rows.append({
+                        "date": str(item.get("date") or "")[:10],
+                        "activity_type": item.get("activity_type", ""),
+                        "net_amount": float(item.get("net_amount") or 0.0),
+                        "description": item.get("description", "") or "",
+                    })
+                if len(page) < 100:
+                    break
+                page_token = page[-1].get("id")
+                if not page_token:
+                    break
+        except Exception as e:
+            logger.warning(f"Could not fetch funding history: {e}")
+            return pd.DataFrame()
+
+        if not rows:
+            return pd.DataFrame()
+        return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 
     def get_positions(self) -> pd.DataFrame:
         """Get all open positions as a DataFrame."""

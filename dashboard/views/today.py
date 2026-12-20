@@ -1,7 +1,9 @@
 """
 dashboard/views/today.py — The home screen: what matters right now, on one page.
 
-Positions and how far each is from its stop and its take-profit, how many
+What the money is doing — paid in, worth now, profit or loss in money and in
+percent, cash left — then positions and how far each is from its stop and its
+take-profit, how many
 discovered names are waiting for approval, the latest alerts, whether the bot is
 writing data, and where the shadow run has got to. All of it reads the S3-backed
 helpers in dashboard.data_access, so a hosted container shows what the bot
@@ -40,6 +42,10 @@ NEAR_STOP_PCT = 2.0
 # How many alerts and waiting names to show before pointing at the full page.
 ALERT_LIMIT = 8
 CANDIDATE_LIMIT = 5
+
+# What the all-time return is compared against. A benchmark is only shown when
+# both its starting and current price can be read.
+BENCHMARK = "SPY"
 
 
 # ── Shaping ───────────────────────────────────────────────────────
@@ -223,6 +229,57 @@ def _load_positions() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
+def _load_account() -> dict:
+    try:
+        from src.ingestion.alpaca_client import AlpacaClient
+        return AlpacaClient().get_account()
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _load_funding() -> pd.DataFrame:
+    """Deposits and withdrawals. Rarely changes, so cached for longer."""
+    try:
+        from src.ingestion.alpaca_client import AlpacaClient
+        return AlpacaClient().get_funding_history()
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _load_benchmark_pct(since: Optional[str], ticker: str) -> Optional[float]:
+    """
+    What the benchmark did over the same period, or None.
+
+    The starting price comes from stored history, the current one from a single
+    quote — so a stale local file cannot make the comparison look better or
+    worse than it was.
+    """
+    if not since:
+        return None
+    try:
+        from dashboard.money import benchmark_return
+        from src.config import get_config
+        from src.ingestion.storage import ParquetStore
+
+        bars = ParquetStore(get_config().data.storage_path).load_ohlcv(ticker)
+        if bars is None or bars.empty or "timestamp" not in bars.columns:
+            return None
+        start_day = pd.to_datetime(since, utc=True)
+        earlier = bars[pd.to_datetime(bars["timestamp"], utc=True) <= start_day]
+        if earlier.empty:
+            return None
+
+        from src.ingestion.alpaca_client import AlpacaClient
+        return benchmark_return(
+            earlier.iloc[-1]["close"], AlpacaClient().get_latest_price(ticker)
+        )
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def _load_candidates() -> pd.DataFrame:
     try:
         from src.discovery.universe_manager import UniverseManager, STATUS_CANDIDATE
@@ -281,6 +338,143 @@ def _go(page: str, section: str) -> None:
     st.session_state[section_key(page)] = section
     st.rerun()
 
+# _fmt_price doubles as the money formatter: same shape, same em dash when a
+# figure is unknown.
+_fmt_money = _fmt_price
+
+
+def _fmt_signed_money(value: Optional[float]) -> str:
+    """Money with its sign, because a loss must not read like a balance."""
+    if value is None:
+        return "—"
+    return f"{'+' if value >= 0 else '−'}${abs(value):,.2f}"
+
+
+def money_lines(summary: dict) -> list[str]:
+    """
+    The sentences under the money figures, in order.
+
+    Kept out of the rendering so the wording can be tested: these lines say what
+    the numbers mean, and a wrong one is worse than no line at all.
+
+    Args:
+        summary: A dashboard.money.summarise() result.
+
+    Returns:
+        Captions to show, in order. Empty when there is nothing to add.
+    """
+    lines: list[str] = []
+
+    since = summary.get("funded_since")
+    if summary.get("invested") is None:
+        lines.append(
+            "Could not read the funding history, so “paid in” and the overall "
+            "result are unavailable. Everything else is live."
+        )
+    elif since:
+        lines.append(f"Paid in since {since}.")
+
+    realized = summary.get("realized")
+    if realized is not None:
+        lines.append(
+            f"Of that result, {_fmt_signed_money(realized)} is banked — closed "
+            "trades, fees and anything else that moved cash — and "
+            f"{_fmt_signed_money(summary.get('unrealized'))} is still riding on "
+            "open positions."
+        )
+
+    bench = summary.get("benchmark_pct")
+    if bench is not None:
+        name = summary.get("benchmark_name") or "the benchmark"
+        gap = summary.get("vs_benchmark_pct")
+        if gap is None:
+            lines.append(f"{name} returned {bench:+.1f}% over the same period.")
+        else:
+            verb = "ahead of" if gap >= 0 else "behind"
+            lines.append(
+                f"{name} returned {bench:+.1f}% over the same period — "
+                f"{abs(gap):.1f} points {verb} it."
+            )
+
+    if not summary.get("today_is_live"):
+        lines.append(
+            "Markets are closed, so there is no change to show for today — "
+            "it reappears at the next session."
+        )
+
+    lines.extend(summary.get("checks") or [])
+    return lines
+
+
+def _render_money(open_now: bool) -> None:
+    """The money section: paid in, what it is worth now, and the difference."""
+    from dashboard.money import net_deposits, summarise
+
+    account = _load_account()
+    if not account:
+        st.warning(
+            "Could not reach the broker, so the money figures are unavailable. "
+            "The rest of the page still works."
+        )
+        return
+
+    funding = _load_funding()
+    summary = summarise(
+        account,
+        _load_positions(),
+        funding=funding,
+        market_open=open_now,
+        benchmark_pct=_load_benchmark_pct(net_deposits(funding)["since"], BENCHMARK),
+        benchmark_name=BENCHMARK,
+    )
+
+    st.subheader("Your money")
+
+    row1 = st.columns(3)
+    row1[0].metric(
+        "Paid in",
+        _fmt_money(summary["invested"]),
+        help="Deposits minus withdrawals — your own money, not the system's.",
+    )
+    row1[1].metric(
+        "Worth now",
+        _fmt_money(summary["value"]),
+        delta=(
+            f"{_fmt_signed_money(summary['today'])} today"
+            if summary["today_is_live"] and summary["today"] is not None else None
+        ),
+        help="Cash plus the market value of everything held.",
+    )
+    pnl_pct = summary["pnl_pct"]
+    row1[2].metric(
+        "Profit / loss",
+        _fmt_signed_money(summary["pnl"]),
+        delta=None if pnl_pct is None else f"{pnl_pct:+.1f}% all time",
+        help="What it is worth now, less what you paid in.",
+    )
+
+    row2 = st.columns(3)
+    row2[0].metric(
+        "Cash to invest",
+        _fmt_money(summary["cash"]),
+        help="Settled cash the system can still put to work.",
+    )
+    row2[1].metric(
+        f"In positions ({summary['positions_count']})",
+        _fmt_money(summary["positions_value"]),
+        help="Market value of the open positions.",
+    )
+    unreal_pct = summary["unrealized_pct"]
+    row2[2].metric(
+        "Open P&L",
+        _fmt_signed_money(summary["unrealized"]),
+        delta=None if unreal_pct is None else f"{unreal_pct:+.1f}% on cost",
+        help="Profit or loss on positions still open, against what they cost.",
+    )
+
+    for line in money_lines(summary):
+        st.caption(line)
+
 
 def bot_data_label(state: dict) -> str:
     """Short value for the "Bot data" metric, from a freshness() result."""
@@ -304,14 +498,19 @@ def render_today_page() -> None:
 
     open_now = market_open()
     state = freshness(last_bot_write(), open_now)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Mode", mode)
-    c2.metric("Market", "Open" if open_now else "Closed")
-    c3.metric("Bot data", bot_data_label(state), help=state["help"])
+    st.caption(
+        f"**{mode}** · Market {'open' if open_now else 'closed'} · "
+        f"{bot_data_label(state)}"
+    )
     if state["level"] == "stale":
         st.error(state["help"])
     elif state["level"] == "unknown":
         st.caption(state["help"])
+
+    st.divider()
+
+    # ── The money ─────────────────────────────────────────────────
+    _render_money(open_now)
 
     st.divider()
 
