@@ -149,6 +149,13 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
 - Every module gets secrets via `from src.secrets import Secrets`
 - All data goes through `ParquetStore` — no direct file I/O elsewhere
 - Use `loguru` for all logging — never `print()` in production code
+- Outbound notifications are suppressed unless the process is the live bot.
+  `src.notifications.suppression_reason()` returns a reason (and `notify()`
+  sends nothing, writes no feed row) when pytest is in the process, or when
+  `STOCKAI_NOTIFY` is `0/off/false/no`. Set `STOCKAI_NOTIFY=0` in a dev `.env`;
+  leave it unset on the server. `tests/conftest.py` additionally fails any test
+  that reaches a sender. Never bypass this to "test a real alert" — a fake kill
+  switch in the real channel teaches you to ignore the real one.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 

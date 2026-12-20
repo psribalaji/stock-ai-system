@@ -13,6 +13,8 @@ Telegram messages are sent via bot API (optional, needs config).
 from __future__ import annotations
 
 import json
+import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -21,6 +23,36 @@ import pandas as pd
 from loguru import logger
 
 from src.config import get_config
+
+
+# Env var that switches outbound notifications off for a whole process.
+# Set STOCKAI_NOTIFY=0 on a development machine so local runs can never put a
+# fake alert in the same channel as the live bot's real ones.
+_OFF_VALUES = {"0", "off", "false", "no"}
+
+
+def _running_under_pytest() -> bool:
+    """True when the current process is a test run."""
+    return "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules
+
+
+def suppression_reason() -> Optional[str]:
+    """
+    Return why outbound notifications are suppressed, or None when they are live.
+
+    Tests are suppressed unconditionally: a test must never be able to send a
+    fake kill-switch alert to the same place the real one arrives. A dev machine
+    opts out with STOCKAI_NOTIFY=0.
+
+    Returns:
+        Short reason string, or None if notifications may go out.
+    """
+    if _running_under_pytest():
+        return "test run"
+    value = os.environ.get("STOCKAI_NOTIFY", "").strip().lower()
+    if value in _OFF_VALUES:
+        return "STOCKAI_NOTIFY is off"
+    return None
 
 
 # Notification levels with emoji
@@ -69,6 +101,14 @@ class Notifier:
         """
         icon = _ICONS.get(level, "📌")
         timestamp = datetime.now(timezone.utc)
+
+        # Suppressed: log locally and stop. Nothing is sent to Telegram and
+        # nothing is written to the shared activity feed, so a test or a local
+        # run cannot be mistaken for the live bot.
+        reason = suppression_reason()
+        if reason is not None:
+            logger.info(f"[Notifier] (not sent — {reason}) {icon} {message}")
+            return
 
         # Always log to activity feed
         self._log_to_parquet(timestamp, level, icon, message, ticker, data)
@@ -123,8 +163,14 @@ class Notifier:
     # ── Telegram ──────────────────────────────────────────────────
 
     def _send_telegram(self, text: str) -> None:
+        # Second line of defence: notify() already stops here, but a direct
+        # caller must not be able to reach Telegram from a test or dev run.
+        reason = suppression_reason()
+        if reason is not None:
+            logger.debug(f"[Telegram] Not sent — {reason}")
+            return
+
         try:
-            import os
             import httpx
             token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
             chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
