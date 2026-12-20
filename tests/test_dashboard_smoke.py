@@ -121,9 +121,20 @@ class _FakeAlpaca:
         return pd.DataFrame()
 
     def get_funding_history(self, *_args, **_kwargs):
-        # An account whose funding history cannot be read is a state the money
-        # section has to render.
-        return pd.DataFrame()
+        # An account the broker records no deposits for is a state the money
+        # section has to render — marked the way the real client marks it, so
+        # the page takes the same branch here as it does in the wild.
+        return self._marked_empty()
+
+    def get_portfolio_history(self, *_args, **_kwargs):
+        return self._marked_empty()
+
+    @staticmethod
+    def _marked_empty() -> pd.DataFrame:
+        frame = pd.DataFrame()
+        frame.attrs["status"] = "empty"
+        frame.attrs["reason"] = None
+        return frame
 
     def get_recent_bars(self, *_args, **_kwargs):
         return pd.DataFrame()

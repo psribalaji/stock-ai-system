@@ -34,6 +34,10 @@ class AlpacaClient:
         self.api_key    = api_key    or Secrets.alpaca_api_key()
         self.secret_key = secret_key or Secrets.alpaca_secret_key()
         self.is_paper   = self.config.is_paper
+        # Recorded for logs and diagnostics only: the endpoint is chosen by
+        # paper= below, and ONE TradingClient serves every read and write in
+        # this class. There is no second base URL and no second key, so two
+        # reads from the same client cannot be answering for different accounts.
         self.base_url   = self.PAPER_BASE_URL if self.is_paper else self.LIVE_BASE_URL
 
         self._trading_client = None
@@ -83,6 +87,29 @@ class AlpacaClient:
             "trading_blocked": account.trading_blocked,
         }
 
+    # ── How these reads report themselves ────────────────────────
+    #
+    # get_account() and get_positions() either answer or raise. The two reads
+    # below cannot: a dashboard asking "how much did I pay in" must stay up when
+    # the broker will not say. So they return an empty frame instead — and an
+    # empty frame on its own is a lie by omission, because "the broker records
+    # nothing" and "the request never got through" look identical and need
+    # different words on screen. Every frame therefore carries:
+    #   status "ok"    — rows, and they are in the frame
+    #   status "empty" — the broker answered, and there is nothing to report
+    #   status "error" — the request failed; reason holds the API's own message
+    # pandas keeps .attrs through copies and pickling, which is how these travel
+    # through the dashboard's cache.
+
+    @staticmethod
+    def _marked(
+        frame: pd.DataFrame, status: str, reason: Optional[str] = None
+    ) -> pd.DataFrame:
+        """Attach a read status (and any failure reason) to a result frame."""
+        frame.attrs["status"] = status
+        frame.attrs["reason"] = (str(reason)[:200] if reason else None)
+        return frame
+
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=8))
     def get_portfolio_history(
         self,
@@ -94,6 +121,11 @@ class AlpacaClient:
         """
         Account equity over time, as the broker recorded it.
 
+        When no start date is given the request goes out as a period ("all",
+        "1M"). Some accounts answer that with nothing, so a period that comes
+        back empty is asked again as an explicit date range — the same question
+        in the shape the API is happiest with. One retry, then it gives up.
+
         Args:
             period:    Alpaca period string ("1D", "1W", "1M", "3M", "1A", "all").
                        Ignored when start is given.
@@ -103,42 +135,64 @@ class AlpacaClient:
 
         Returns:
             DataFrame with date, equity and profit_loss, oldest first, with the
-            broker's empty days dropped. Empty when the call fails — the caller
-            shows no chart rather than a wrong one.
+            broker's empty days dropped, marked with a read status (see above).
+            Empty when the call fails — the caller shows no chart rather than a
+            wrong one.
         """
         try:
-            from alpaca.trading.requests import GetPortfolioHistoryRequest
-
-            if start is not None:
-                request = GetPortfolioHistoryRequest(
-                    start=start, end=end or date.today(), timeframe=timeframe,
+            rows = self._portfolio_history_rows(period, timeframe, start, end)
+            if not rows and start is None:
+                # Same question, asked as a date range instead of a period.
+                rows = self._portfolio_history_rows(
+                    None, timeframe, self._EARLIEST_HISTORY_START, date.today()
                 )
-            else:
-                request = GetPortfolioHistoryRequest(period=period, timeframe=timeframe)
-
-            history = self._trading_client.get_portfolio_history(request)
-            stamps = list(getattr(history, "timestamp", None) or [])
-            equity = list(getattr(history, "equity", None) or [])
-            if not stamps or not equity:
-                return pd.DataFrame()
-
-            profit = list(getattr(history, "profit_loss", None) or [None] * len(stamps))
-            rows = []
-            for i, stamp in enumerate(stamps):
-                value = equity[i] if i < len(equity) else None
-                if not value:  # the broker reports empty days as 0 or None
-                    continue
-                rows.append({
-                    "date": datetime.fromtimestamp(stamp).date(),
-                    "equity": float(value),
-                    "profit_loss": float(profit[i] or 0.0) if i < len(profit) else 0.0,
-                })
             if not rows:
-                return pd.DataFrame()
-            return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+                return self._marked(pd.DataFrame(), "empty")
+            frame = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+            return self._marked(frame, "ok")
         except Exception as e:
             logger.warning(f"Could not fetch portfolio history: {e}")
-            return pd.DataFrame()
+            return self._marked(pd.DataFrame(), "error", e)
+
+    # Far enough back to cover any account this system has ever traded. Used
+    # only for the date-range retry above, where a start date is required.
+    _EARLIEST_HISTORY_START = date(2015, 1, 1)
+
+    def _portfolio_history_rows(
+        self,
+        period: Optional[str],
+        timeframe: str,
+        start: Optional[date],
+        end: Optional[date],
+    ) -> list[dict]:
+        """One portfolio-history request, as plain rows. Raises on failure."""
+        from alpaca.trading.requests import GetPortfolioHistoryRequest
+
+        if start is not None:
+            request = GetPortfolioHistoryRequest(
+                start=start, end=end or date.today(), timeframe=timeframe,
+            )
+        else:
+            request = GetPortfolioHistoryRequest(period=period, timeframe=timeframe)
+
+        history = self._trading_client.get_portfolio_history(request)
+        stamps = list(getattr(history, "timestamp", None) or [])
+        equity = list(getattr(history, "equity", None) or [])
+        if not stamps or not equity:
+            return []
+
+        profit = list(getattr(history, "profit_loss", None) or [None] * len(stamps))
+        rows = []
+        for i, stamp in enumerate(stamps):
+            value = equity[i] if i < len(equity) else None
+            if not value:  # the broker reports empty days as 0 or None
+                continue
+            rows.append({
+                "date": datetime.fromtimestamp(stamp).date(),
+                "equity": float(value),
+                "profit_loss": float(profit[i] or 0.0) if i < len(profit) else 0.0,
+            })
+        return rows
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=8))
     def get_funding_history(self, max_pages: int = 10) -> pd.DataFrame:
@@ -149,59 +203,73 @@ class AlpacaClient:
         make": account equity alone cannot tell the two apart. alpaca-py has no
         model for the activities endpoint, so this calls it directly. Read-only.
 
+        The types are asked for in one request. When that comes back with
+        nothing, each type is asked for again on its own path — the same
+        question in the other shape the API accepts — before the account is
+        reported as never funded.
+
         Args:
             max_pages: Page limit, so a long history cannot loop forever.
 
         Returns:
             DataFrame with date, activity_type, net_amount (positive in, negative
-            out) and description, oldest first. Empty when the account has never
-            been funded or the call fails.
+            out) and description, oldest first, marked with a read status (see
+            above). Empty when the account has never been funded or the call
+            fails, and the status says which.
         """
-        # CSD/CSW are cash deposits and withdrawals; JNLC is a cash journal,
-        # which is how some accounts are funded.
-        types = "CSD,CSW,JNLC"
-        rows: list[dict] = []
-        page_token: Optional[str] = None
-
         try:
-            for _ in range(max_pages):
-                params: dict = {"activity_types": types, "page_size": 100}
-                if page_token:
-                    params["page_token"] = page_token
-                page = self._trading_client.get("/account/activities", params)
-                if not page:
-                    break
-                for item in page:
-                    rows.append({
-                        "date": str(item.get("date") or "")[:10],
-                        "activity_type": item.get("activity_type", ""),
-                        "net_amount": float(item.get("net_amount") or 0.0),
-                        "description": item.get("description", "") or "",
-                    })
-                if len(page) < 100:
-                    break
-                page_token = page[-1].get("id")
-                if not page_token:
-                    break
+            rows = self._activity_rows("/account/activities", max_pages,
+                                       {"activity_types": ",".join(self.FUNDING_TYPES)})
+            if not rows:
+                for kind in self.FUNDING_TYPES:
+                    rows.extend(
+                        self._activity_rows(f"/account/activities/{kind}", max_pages)
+                    )
         except Exception as e:
             # "The broker refused the request" and "this account has no
             # deposits" are different answers, and the dashboard says different
             # things about them — so the reason travels with the result. The
             # text is the API's own message; it carries no credentials.
             logger.warning(f"Could not fetch funding history: {e}")
-            failed = pd.DataFrame()
-            failed.attrs["status"] = "error"
-            failed.attrs["reason"] = str(e)[:200]
-            return failed
+            return self._marked(pd.DataFrame(), "error", e)
 
         if not rows:
-            empty = pd.DataFrame()
-            empty.attrs["status"] = "empty"
-            return empty
+            return self._marked(pd.DataFrame(), "empty")
 
         frame = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-        frame.attrs["status"] = "ok"
-        return frame
+        return self._marked(frame, "ok")
+
+    # CSD/CSW are cash deposits and withdrawals; JNLC is a cash journal, which
+    # is how some accounts are funded.
+    FUNDING_TYPES = ("CSD", "CSW", "JNLC")
+
+    def _activity_rows(
+        self, path: str, max_pages: int, extra: Optional[dict] = None,
+    ) -> list[dict]:
+        """One activities endpoint, paged to the end. Raises on failure."""
+        rows: list[dict] = []
+        page_token: Optional[str] = None
+
+        for _ in range(max_pages):
+            params: dict = {"page_size": 100, **(extra or {})}
+            if page_token:
+                params["page_token"] = page_token
+            page = self._trading_client.get(path, params)
+            if not page:
+                break
+            for item in page:
+                rows.append({
+                    "date": str(item.get("date") or "")[:10],
+                    "activity_type": item.get("activity_type", ""),
+                    "net_amount": float(item.get("net_amount") or 0.0),
+                    "description": item.get("description", "") or "",
+                })
+            if len(page) < 100:
+                break
+            page_token = page[-1].get("id")
+            if not page_token:
+                break
+        return rows
 
     def get_positions(self) -> pd.DataFrame:
         """Get all open positions as a DataFrame."""

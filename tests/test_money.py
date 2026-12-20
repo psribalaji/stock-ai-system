@@ -471,7 +471,9 @@ class TestFundingHistoryCall:
         assert frame["net_amount"].tolist() == [800.0, 200.0]
 
     def test_an_empty_history_is_an_empty_frame(self):
-        client, _ = self._client([[]])
+        # One answer per shape the call is asked in: the combined query, then
+        # one path per funding type.
+        client, _ = self._client([[], [], [], []])
 
         assert client.get_funding_history().empty
 
@@ -493,13 +495,17 @@ class TestFundingHistoryCall:
         assert len(frame) == 300
 
     def test_it_asks_only_for_cash_movements(self):
-        client, trading = self._client([[]])
+        client, trading = self._client([[], [], [], []])
 
         client.get_funding_history()
 
-        _path, params = trading.get.call_args[0]
+        _path, params = trading.get.call_args_list[0][0]
         assert "CSD" in params["activity_types"]
         assert "CSW" in params["activity_types"]
+        # The per-type retry asks for those same types and nothing else.
+        retried = [call[0][0] for call in trading.get.call_args_list[1:]]
+        assert retried == [f"/account/activities/{t}"
+                           for t in client.FUNDING_TYPES]
 
 
 # ── 7. A window of time ───────────────────────────────────────────
@@ -1063,7 +1069,9 @@ class TestHistoryLookback:
         assert calls[0]["period"] == "all"
         assert calls[0]["start"] is None
 
-    def test_a_broken_broker_call_gives_an_empty_frame(self, monkeypatch):
+    def test_a_broken_broker_call_gives_an_empty_frame_and_says_why(
+        self, monkeypatch,
+    ):
         import datetime as dt
 
         import src.ingestion.alpaca_client as alpaca_module
@@ -1076,7 +1084,13 @@ class TestHistoryLookback:
         monkeypatch.setattr(alpaca_module, "AlpacaClient", _Broken)
         _load_history.clear()
 
-        assert _load_history(dt.date(2026, 12, 14), dt.date(2026, 12, 20)).empty
+        frame, status, reason = _load_history(
+            dt.date(2026, 12, 14), dt.date(2026, 12, 20)
+        )
+
+        assert frame.empty
+        assert status == "error", "a crash must not read as an empty account"
+        assert "no" in (reason or "")
 
 
 # ── 9. When the funding history cannot be had ─────────────────────
@@ -1229,3 +1243,289 @@ class TestPaidInEstimate:
 
         assert summary["invested"] is None
         assert summary["invested_is_estimate"] is False
+
+
+# ── 11. When BOTH broker reads come back empty ────────────────────
+#
+# The hosted dashboard showed "paid in" and the overall result as dashes beside
+# a live account value, with "the broker records no deposits for this account",
+# while the period picker said there was no equity history. Both of those read
+# like answers from the broker. They are also exactly what a crashed call, or a
+# container running an older src.ingestion in memory, looks like — because the
+# loaders swallowed the exception and returned a bare frame. These pin the
+# difference, the second shape each read is asked in, and the figure that now
+# stands in rather than a dash.
+
+
+class _Recorder:
+    """A trading client that records the paths it was asked for."""
+
+    def __init__(self, answers: dict):
+        self.answers = answers
+        self.paths: list[str] = []
+
+    def get(self, path, data=None):
+        self.paths.append(path)
+        answer = self.answers.get(path, [])
+        return answer() if callable(answer) else answer
+
+
+def _client(trading):
+    from src.ingestion.alpaca_client import AlpacaClient
+
+    client = AlpacaClient.__new__(AlpacaClient)
+    client._trading_client = trading
+    return client
+
+
+class TestFundingHistoryAsksTwice:
+
+    def test_an_empty_combined_query_is_retried_per_type(self):
+        """
+        The one-request form returning nothing is not proof of an unfunded
+        account — the same question on each type's own path may answer.
+        """
+        recorder = _Recorder({
+            "/account/activities": [],
+            "/account/activities/CSD": [
+                {"date": "2026-06-10", "activity_type": "CSD",
+                 "net_amount": "500", "description": ""},
+            ],
+        })
+
+        frame = _client(recorder).get_funding_history()
+
+        assert frame.attrs["status"] == "ok"
+        assert len(frame) == 1
+        assert "/account/activities/CSD" in recorder.paths
+
+    def test_a_good_combined_query_asks_nothing_more(self):
+        recorder = _Recorder({
+            "/account/activities": [
+                {"date": "2026-06-10", "activity_type": "CSD",
+                 "net_amount": "500", "description": ""},
+            ],
+        })
+
+        _client(recorder).get_funding_history()
+
+        assert recorder.paths == ["/account/activities"]
+
+    def test_every_form_empty_still_reads_as_empty(self):
+        recorder = _Recorder({})
+
+        frame = _client(recorder).get_funding_history()
+
+        assert frame.attrs["status"] == "empty"
+        assert frame.attrs.get("reason") is None
+
+
+class TestPortfolioHistoryStatus:
+
+    def _history(self, points: int):
+        class _History:
+            timestamp = [1_765_000_000 + i * 86_400 for i in range(points)]
+            equity = [500.0 + i for i in range(points)]
+            profit_loss = [0.0] * points
+        return _History()
+
+    def test_a_refused_call_is_marked_as_refused(self):
+        from unittest.mock import MagicMock
+
+        trading = MagicMock()
+        trading.get_portfolio_history.side_effect = RuntimeError("403 forbidden")
+
+        frame = _client(trading).get_portfolio_history(period="all")
+
+        assert frame.empty
+        assert frame.attrs["status"] == "error"
+        assert "403" in frame.attrs["reason"]
+
+    def test_a_good_call_is_marked_ok(self):
+        from unittest.mock import MagicMock
+
+        trading = MagicMock()
+        trading.get_portfolio_history.return_value = self._history(3)
+
+        frame = _client(trading).get_portfolio_history(period="all")
+
+        assert frame.attrs["status"] == "ok"
+        assert len(frame) == 3
+
+    def test_an_empty_period_is_retried_as_a_date_range(self):
+        """
+        A period the account answers with nothing is asked again as explicit
+        dates — the same question in the other shape the API accepts.
+        """
+        from unittest.mock import MagicMock
+
+        trading = MagicMock()
+        answers = [self._history(0), self._history(2)]
+        trading.get_portfolio_history.side_effect = lambda _r: answers.pop(0)
+
+        frame = _client(trading).get_portfolio_history(period="all")
+
+        assert frame.attrs["status"] == "ok"
+        assert len(frame) == 2
+        requests = [c.args[0] for c in trading.get_portfolio_history.call_args_list]
+        assert requests[0].period == "all" and requests[0].start is None
+        assert requests[1].start is not None, "the retry must carry dates"
+
+    def test_a_window_request_is_not_retried_as_something_wider(self):
+        """A window that is genuinely quiet must not silently widen itself."""
+        import datetime as dt
+        from unittest.mock import MagicMock
+
+        trading = MagicMock()
+        trading.get_portfolio_history.return_value = self._history(0)
+
+        frame = _client(trading).get_portfolio_history(
+            start=dt.date(2026, 12, 14), end=dt.date(2026, 12, 20),
+        )
+
+        assert frame.attrs["status"] == "empty"
+        assert trading.get_portfolio_history.call_count == 1
+
+
+class TestLoadersSayWhyTheyAreEmpty:
+
+    def test_a_crashed_funding_loader_is_an_error_not_an_empty_account(
+        self, monkeypatch,
+    ):
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.views.today import _load_funding
+
+        class _Broken:
+            def __init__(self, *_a, **_k):
+                raise AttributeError("get_funding_history")
+
+        monkeypatch.setattr(alpaca_module, "AlpacaClient", _Broken)
+        _load_funding.clear()
+
+        frame, status, reason = _load_funding()
+
+        assert frame.empty
+        assert status == "error"
+        assert "get_funding_history" in (reason or "")
+
+    def test_the_status_comes_back_beside_the_frame(self, monkeypatch):
+        """
+        Not only in DataFrame.attrs: the difference between "no deposits" and
+        "the call failed" is too important to rest on what a cache preserves.
+        """
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.views.today import _load_funding
+
+        class _Fake:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def get_funding_history(self):
+                frame = pd.DataFrame()
+                frame.attrs["status"] = "empty"
+                return frame
+
+        monkeypatch.setattr(alpaca_module, "AlpacaClient", _Fake)
+        _load_funding.clear()
+
+        assert _load_funding()[1] == "empty"
+
+
+class TestStaleBrokerModule:
+
+    def test_a_client_without_the_newer_reads_is_reported(self, monkeypatch):
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.data_access import broker_module_mismatch
+
+        class _Old:
+            def get_account(self): ...
+            def get_positions(self): ...
+
+        monkeypatch.setattr(alpaca_module, "AlpacaClient", _Old)
+
+        message = broker_module_mismatch()
+
+        assert message and "older" in message and "Reboot" in message
+
+    def test_the_current_client_reports_nothing(self):
+        from dashboard.data_access import broker_module_mismatch
+
+        assert broker_module_mismatch() is None
+
+
+class TestNoDashBesideALiveAccountValue:
+
+    def test_holdings_stand_in_when_neither_history_can_be_read(self):
+        from dashboard.money import paid_in_from_holdings, summarise
+
+        account = _account(equity=1000.0, cash=400.0)
+        positions = _positions({"market_value": 600.0, "unrealized_pl": 100.0,
+                                "qty": 10.0, "avg_entry_price": 50.0})
+
+        last_resort = paid_in_from_holdings(account, positions)
+        assert last_resort == pytest.approx(900.0)  # 400 cash + 500 cost
+
+        summary = summarise(
+            account, positions, funding=pd.DataFrame(),
+            invested_last_resort=last_resort,
+        )
+
+        assert summary["invested"] == pytest.approx(900.0)
+        assert summary["invested_basis"] == "holdings"
+        assert summary["invested_is_estimate"] is True
+        # It counts closed trades as break-even, so what is left is the open P&L.
+        assert summary["pnl"] == pytest.approx(summary["unrealized"])
+
+    def test_the_equity_history_is_preferred_to_the_holdings(self):
+        from dashboard.money import summarise
+
+        summary = summarise(
+            _account(equity=1000.0), _positions(), funding=pd.DataFrame(),
+            invested_estimate=800.0, invested_last_resort=900.0,
+        )
+
+        assert summary["invested"] == pytest.approx(800.0)
+        assert summary["invested_basis"] == "history"
+
+    def test_real_deposits_beat_both_stand_ins(self):
+        from dashboard.money import summarise
+
+        summary = summarise(
+            _account(equity=1000.0), _positions(),
+            funding=_funding({"net_amount": 700.0}),
+            invested_estimate=800.0, invested_last_resort=900.0,
+        )
+
+        assert summary["invested"] == pytest.approx(700.0)
+        assert summary["invested_basis"] == "funding"
+
+    def test_an_unreadable_account_invents_nothing(self):
+        from dashboard.money import paid_in_from_holdings
+
+        assert paid_in_from_holdings({}, _positions()) is None
+        assert paid_in_from_holdings(None, None) is None
+
+    def test_the_rough_estimate_says_what_it_assumes(self):
+        from dashboard.money import summarise
+        from dashboard.views.today import money_lines
+
+        refused = pd.DataFrame()
+        refused.attrs["status"] = "error"
+        refused.attrs["reason"] = "403 forbidden"
+
+        summary = summarise(
+            _account(equity=1000.0), _positions(), funding=refused,
+            invested_last_resort=900.0,
+        )
+        lines = " ".join(money_lines(summary, "error", "503 unavailable"))
+
+        assert "rough estimate" in lines
+        assert "403 forbidden" in lines and "503 unavailable" in lines
+        assert "break-even" in lines
+
+    def test_the_label_marks_which_stand_in_was_used(self):
+        from dashboard.views.today import _ESTIMATE_SUFFIX
+
+        assert _ESTIMATE_SUFFIX["history"].strip() == "(estimated)"
+        assert _ESTIMATE_SUFFIX["holdings"].strip() == "(rough estimate)"
+        assert "funding" not in _ESTIMATE_SUFFIX, "real deposits need no caveat"
