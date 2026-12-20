@@ -29,6 +29,7 @@ _SCHEMA_COLS = [
     "mention_spike", "avg_sentiment", "sources",
     "market_cap", "avg_volume", "latest_price",
     "signal_count", "notes",
+    "discovery_score",
 ]
 
 
@@ -42,17 +43,77 @@ class UniverseManager:
     Manages the dynamic ticker watchlist.
     Persists discovered candidates to data/discovery/watchlist.parquet.
 
-    Important: auto_approve is ALWAYS False — human approval required
-    via the dashboard before any ticker enters the trading pipeline.
+    Approval is hybrid. With discovery.auto_approve true, a candidate is
+    auto-approved only when its discovery score reaches
+    discovery.auto_approve_min_score; weaker candidates are stored as
+    CANDIDATE and wait for a human to click Approve in the dashboard. With
+    auto_approve false, every candidate waits for a human, as before.
+
+    Either way the discovery score is not trade confidence: an approved ticker
+    still has to clear signals.min_confidence and every RiskManager rule before
+    an order is placed.
     """
 
-    def __init__(self, base_path: str = "./data", sync_to_s3: bool | None = None, auto_approve: bool | None = None) -> None:
+    def __init__(
+        self,
+        base_path: str = "./data",
+        sync_to_s3: bool | None = None,
+        auto_approve: bool | None = None,
+        auto_approve_min_score: float | None = None,
+    ) -> None:
         self.config = get_config()
         self.base = Path(base_path)
         self.watchlist_path = self.base / "discovery" / "watchlist.parquet"
         self.watchlist_path.parent.mkdir(parents=True, exist_ok=True)
         self._sync = self.config.data.sync_to_s3 if sync_to_s3 is None else sync_to_s3
         self._auto_approve = auto_approve if auto_approve is not None else self.config.discovery.auto_approve
+        self._auto_approve_min_score = (
+            auto_approve_min_score
+            if auto_approve_min_score is not None
+            else getattr(self.config.discovery, "auto_approve_min_score", 0.0)
+        )
+
+    # ── Approval gate ─────────────────────────────────────────────────────────
+
+    def _candidate_score(self, st: ScreenedTicker) -> float:
+        """
+        Return the discovery score used by the approval gate.
+
+        Prefers the score TrendScanner already computed. Falls back to
+        mention_spike x source weight so a ScreenedTicker built outside
+        TrendScanner.scan() is still scored the same way.
+
+        Args:
+            st: Screened candidate.
+
+        Returns:
+            Discovery score (>= 0.0).
+        """
+        tt = st.trending_data
+        score = float(getattr(tt, "discovery_score", 0.0) or 0.0)
+        if score > 0:
+            return score
+
+        weights = getattr(self.config.discovery, "source_weights", {}) or {}
+        sources = list(getattr(tt, "sources", []) or [])
+        weight  = max((float(weights.get(s, 1.0)) for s in sources), default=1.0)
+        return float(getattr(tt, "mention_spike", 0.0) or 0.0) * weight
+
+    def _should_auto_approve(self, st: ScreenedTicker) -> tuple[bool, float]:
+        """
+        Decide whether a candidate skips human approval.
+
+        Args:
+            st: Screened candidate.
+
+        Returns:
+            (auto_approve, discovery_score). auto_approve is True only when
+            auto-approval is enabled AND the score reaches the configured cutoff.
+        """
+        score = self._candidate_score(st)
+        if not self._auto_approve:
+            return (False, score)
+        return (score >= self._auto_approve_min_score, score)
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -92,22 +153,43 @@ class UniverseManager:
 
                     if existing_status == STATUS_CANDIDATE:
                         # Re-trending: refresh mention spike + sentiment so dashboard shows fresh data
+                        auto, score = self._should_auto_approve(st)
                         idx = df.index[existing_mask][-1]
-                        df.loc[idx, "mention_spike"] = st.trending_data.mention_spike
-                        df.loc[idx, "avg_sentiment"] = st.trending_data.avg_sentiment
-                        df.loc[idx, "sources"]       = ",".join(st.trending_data.sources)
-                        df.loc[idx, "latest_price"]  = st.latest_price
-                        logger.debug(
-                            f"[UniverseManager] {st.ticker} refreshed as CANDIDATE "
-                            f"(spike={st.trending_data.mention_spike:.1f}x)"
-                        )
+                        df.loc[idx, "mention_spike"]   = st.trending_data.mention_spike
+                        df.loc[idx, "avg_sentiment"]   = st.trending_data.avg_sentiment
+                        df.loc[idx, "sources"]         = ",".join(st.trending_data.sources)
+                        df.loc[idx, "latest_price"]    = st.latest_price
+                        df.loc[idx, "discovery_score"] = round(score, 3)
+
+                        if auto:
+                            # It was parked below the cutoff and has since trended
+                            # harder — promote it rather than leave it waiting.
+                            df.loc[idx, "status"]      = STATUS_APPROVED
+                            df.loc[idx, "approved_at"] = now
+                            logger.info(
+                                f"[UniverseManager] {st.ticker} promoted CANDIDATE → APPROVED "
+                                f"(score={score:.2f} now reaches cutoff "
+                                f"{self._auto_approve_min_score:.2f})"
+                            )
+                            try:
+                                from src.notifications import notify
+                                notify(f"{st.ticker} auto-approved on re-scan "
+                                       f"(score {score:.1f} reached the cutoff)",
+                                       level="approval", ticker=st.ticker)
+                            except Exception:
+                                pass
+                        else:
+                            logger.debug(
+                                f"[UniverseManager] {st.ticker} refreshed as CANDIDATE "
+                                f"(spike={st.trending_data.mention_spike:.1f}x, score={score:.2f})"
+                            )
                         added += 1  # count as "surfaced" for the scan summary
                         continue
 
                     # STATUS_EXPIRED — fall through to re-add as fresh candidate
 
             sources_str = ",".join(st.trending_data.sources)
-            auto = self._auto_approve
+            auto, score = self._should_auto_approve(st)
             new_row = {
                 "ticker":        st.ticker,
                 "company_name":  st.company_name,
@@ -123,24 +205,31 @@ class UniverseManager:
                 "latest_price":  st.latest_price,
                 "signal_count":  0,
                 "notes":         "",
+                "discovery_score": round(score, 3),
             }
 
             df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
             added += 1
             status_label = "auto-approved" if auto else "candidate"
             logger.info(f"[UniverseManager] Added {status_label}: {st.ticker} "
-                        f"(spike={st.trending_data.mention_spike:.1f}x)")
+                        f"(spike={st.trending_data.mention_spike:.1f}x, "
+                        f"score={score:.2f}, cutoff={self._auto_approve_min_score:.2f})")
 
             try:
                 from src.notifications import notify
                 if auto:
                     notify(f"{st.ticker} auto-approved for trading "
-                           f"({st.trending_data.mention_spike:.1f}x spike, "
+                           f"(score {score:.1f}, {st.trending_data.mention_spike:.1f}x spike, "
                            f"sentiment {st.trending_data.avg_sentiment:+.2f})",
+                           level="approval", ticker=st.ticker)
+                elif self._auto_approve:
+                    notify(f"{st.ticker} needs approval — score {score:.1f} is below the "
+                           f"auto-approve cutoff {self._auto_approve_min_score:.1f} "
+                           f"({st.trending_data.mention_spike:.1f}x spike)",
                            level="approval", ticker=st.ticker)
                 else:
                     notify(f"{st.ticker} needs approval "
-                           f"({st.trending_data.mention_spike:.1f}x spike)",
+                           f"(score {score:.1f}, {st.trending_data.mention_spike:.1f}x spike)",
                            level="approval", ticker=st.ticker)
             except Exception:
                 pass
