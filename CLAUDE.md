@@ -287,6 +287,18 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   rather than raising, so a missing file renders an empty state. A distance that
   cannot be computed is `None`, never `0` — "no stop recorded" and "stop at
   zero" are different things.
+- `scripts/post_deploy_check.py` runs from `auto_deploy.sh` after the restart:
+  it asks the broker the home page's questions, and alerts ONCE when a figure
+  the page would show is blank or cash plus holdings disagrees with the account
+  value. Silence means healthy — an alert after every deploy is an alert nobody
+  reads. It makes three reads and nothing else (`ALLOWED_BROKER_CALLS`), and a
+  test fails if the script so much as names an order call. Alerting is gated
+  POSITIVELY on `STOCKAI_POST_DEPLOY`, which only `auto_deploy.sh` sets: a
+  hand-run anywhere else reports to the console. That is deliberate —
+  `STOCKAI_NOTIFY=0` is the documented dev switch but it is a setting someone
+  has to remember, and the owner's Mac turned out not to have it, so the one
+  thing here that can reach a phone does not depend on remembering. Its exit
+  status is logged and never fails the deploy; the release is already out.
 - `tests/fixtures_account.py` is one invented account shaped like a real one:
   funded ONCE mid-June and never topped up, fractional quantities, weekends and
   public holidays absent from the equity history, a quiet stretch, a drawdown and
