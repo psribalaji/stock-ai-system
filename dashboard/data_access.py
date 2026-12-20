@@ -145,6 +145,38 @@ def _load_json(store, path: Path):
         return {}
 
 
+# ── Market hours ──────────────────────────────────────────────────
+
+
+def market_open(now: Optional[datetime] = None) -> bool:
+    """
+    Whether the US stock market is open right now (ET, weekdays 09:30–16:00).
+
+    Holidays are not modelled — this drives a badge and the staleness warning,
+    not a trading decision. app.py keeps its own copy of this check for the
+    sidebar badge; pages read it from here.
+
+    Args:
+        now: Override for the current time (tests). Naive values are read as ET.
+
+    Returns:
+        True while the market is open, False otherwise and on any failure.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        moment = now.astimezone(et) if now is not None and now.tzinfo else (
+            now or datetime.now(et)
+        )
+        if moment.weekday() >= 5:
+            return False
+        open_ = moment.replace(hour=9, minute=30, second=0, microsecond=0)
+        close_ = moment.replace(hour=16, minute=0, second=0, microsecond=0)
+        return open_ <= moment <= close_
+    except Exception:
+        return False
+
+
 # ── When did the bot last write anything? ─────────────────────────
 
 
