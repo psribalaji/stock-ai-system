@@ -178,7 +178,11 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   every shared object has a reader on another machine. `ParquetStore` fetches
   only what is missing locally unless `refresh_reads` is on, which the dashboard
   sets process-wide at startup via `dashboard.data_access.enable_fresh_reads()`
-  (env `STOCKAI_S3_REFRESH_READS`). In that mode a read re-checks S3 with a HEAD
+  (env `STOCKAI_S3_REFRESH_READS`, spelled out as a literal in both packages —
+  code that runs at dashboard import must not import a symbol from `src`, since
+  Streamlit Cloud has been seen serving new dashboard files against an older
+  `src` held in memory, which turned one import into a blank page).
+  In that mode a read re-checks S3 with a HEAD
   at most once per 60s per object and replaces the local copy only when the
   remote one is genuinely newer — never the other way round, so the writer's own
   file is safe. A new file the bot writes and the dashboard shows needs BOTH an

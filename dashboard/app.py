@@ -48,13 +48,23 @@ from dashboard.data_access import (
     freshness,
     last_bot_write,
     load_stop_state,
+    storage_module_mismatch,
 )
 from dashboard.permissions import actions_allowed, mode_label, render_readonly_banner
 from src.config import get_config, reload_config
 
 # Reader mode: every ParquetStore built in this process re-checks S3 before a
 # read, so a long-lived container stops serving the first snapshot it fetched.
-enable_fresh_reads()
+#
+# Guarded: anything that runs at app import can take the whole dashboard down
+# with a blank page and a stack trace, which is how a hosted release failed
+# before. A startup step that cannot complete is reported in the sidebar and the
+# rest of the app still renders.
+_STARTUP_WARNING: Optional[str] = None
+try:
+    enable_fresh_reads()
+except Exception as _exc:  # pragma: no cover — defensive
+    _STARTUP_WARNING = f"Reader mode is off: {_exc}"
 from src.live.live_trader import LiveTrader
 from src.ingestion.storage import ParquetStore
 from src.monitoring.model_monitor import ModelMonitor, DriftReport
@@ -181,6 +191,12 @@ def _sidebar() -> str:
     _readonly_label = mode_label()
     if _readonly_label:
         st.sidebar.warning(_readonly_label)
+
+    # A half-updated process (new dashboard code, older src still in memory)
+    # used to take the app down at import. Now it says so and keeps rendering.
+    for _problem in (_STARTUP_WARNING, storage_module_mismatch()):
+        if _problem:
+            st.sidebar.warning(f"⚠️ {_problem}")
 
     # When did the bot last write anything? The dashboard reads S3, so an old
     # timestamp here means the bot is quiet, not that the page is broken.
