@@ -171,7 +171,7 @@ def _sidebar() -> str:
     cfg = reload_config()
 
     if "page" not in st.session_state:
-        st.session_state["page"] = "Signals Today"
+        st.session_state["page"] = "Today"
 
     st.sidebar.title("StockAI")
 
@@ -233,6 +233,7 @@ def _sidebar() -> str:
             st.rerun()
 
     st.sidebar.caption("TRADING")
+    _nav("🏠  Today",          "Today")
     _nav("🎯  Signals Today",  "Signals Today")
     _nav("💼  Portfolio",      "Portfolio")
     _nav("🔔  Activity Feed",  "Activity Feed")
@@ -1136,7 +1137,10 @@ def _render_config_snapshot(cfg) -> None:
 def main() -> None:
     page = _sidebar()
 
-    if page == "How It Works":
+    if page == "Today":
+        from dashboard.views.today import render_today_page
+        render_today_page()
+    elif page == "How It Works":
         from dashboard.views.onboarding import render_onboarding_page
         render_onboarding_page()
     elif page == "Signals Today":

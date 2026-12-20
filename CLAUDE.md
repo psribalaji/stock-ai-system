@@ -190,6 +190,15 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
 - Dashboard pages that show risk limits read `cfg.effective_risk`, never
   `cfg.risk` — in live mode the bot trades on `live_risk`, and a page showing
   the paper stop tells you a stop sits where it does not.
+- `dashboard/views/today.py` is the dashboard's home screen and the default
+  page. It only reads, and it stays cheap: the shadow-run line counts recorded
+  picks and never scores them, because scoring fetches price history and this is
+  the page that loads on every visit. Shaping lives in Streamlit-free helpers
+  (`position_rows`, `approval_summary`, `shadow_headline`, `alert_rows`) so the
+  numbers can be tested without a runtime; every loader returns an empty value
+  rather than raising, so a missing file renders an empty state. A distance that
+  cannot be computed is `None`, never `0` — "no stop recorded" and "stop at
+  zero" are different things.
 - Tests never reach the shared S3 bucket. `tests/conftest.py` makes
   `ParquetStore._s3_upload` a no-op and `_get_s3` raise, because several tests
   build a real store against the repo's own `data/` with sync on — so a save
