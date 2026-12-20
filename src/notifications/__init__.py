@@ -131,9 +131,31 @@ class Notifier:
 
     # ── Activity log ──────────────────────────────────────────────
 
+    def _store(self):
+        """
+        Return a ParquetStore for the S3 sync, or None if it cannot be built.
+
+        Split out so tests can replace it without importing boto3 or reaching
+        the network.
+        """
+        try:
+            from src.ingestion.storage import ParquetStore
+            return ParquetStore(self.config.data.storage_path)
+        except Exception as e:  # pragma: no cover — config/import failure only
+            logger.warning(f"[Notifier] No store for feed sync: {e}")
+            return None
+
     def _log_to_parquet(
         self, timestamp, level, icon, message, ticker, data
     ) -> None:
+        # Second line of defence. notify() already returns before this, but a
+        # direct caller on a dev machine must not be able to write into the feed
+        # the live bot shares — the same rule as _send_telegram.
+        reason = suppression_reason()
+        if reason is not None:
+            logger.debug(f"[Notifier] Feed row not written — {reason}")
+            return
+
         month = timestamp.strftime("%Y-%m")
         path = self._log_path / f"{month}.parquet"
 
@@ -146,19 +168,77 @@ class Notifier:
             "data": json.dumps(data) if data else "",
         }])
 
-        if path.exists():
-            existing = pd.read_parquet(path)
-            row = pd.concat([existing, row])
+        store = self._store()
 
-        row.to_parquet(path, engine="pyarrow", compression="snappy", index=False)
+        # Read the shared S3 copy BEFORE writing. Several machines write this
+        # one object (server, dashboard), and each used to append only to its
+        # own local file and then upload over the top — so whichever wrote last
+        # replaced every row the others had added.
+        remote, status = (pd.DataFrame(), "disabled")
+        if store is not None:
+            try:
+                remote, status = store.s3_read_parquet(path)
+            except Exception as e:  # pragma: no cover — defensive
+                logger.warning(f"[Notifier] Feed read from S3 failed: {e}")
+                remote, status = pd.DataFrame(), "error"
 
-        # S3 sync
+        frames = [df for df in (remote, self._read_local(path)) if not df.empty]
+        frames.append(row)
+        merged = self._merge_rows(frames)
+
+        merged.to_parquet(path, engine="pyarrow", compression="snappy", index=False)
+
+        if store is None:
+            return
+
+        if status == "error":
+            # The object exists but could not be read. Uploading now would drop
+            # whatever rows are in it. Keep the row locally; the next write that
+            # can read S3 merges and uploads it.
+            logger.warning(
+                "[Notifier] Skipping feed upload — S3 copy unreadable, "
+                "not overwriting it. Row kept locally."
+            )
+            return
+
         try:
-            from src.ingestion.storage import ParquetStore
-            store = ParquetStore(self.config.data.storage_path)
             store._s3_upload(path)
-        except Exception:
-            pass
+        except Exception as e:  # pragma: no cover — _s3_upload swallows its own
+            logger.warning(f"[Notifier] Feed upload failed: {e}")
+
+    @staticmethod
+    def _read_local(path: Path) -> pd.DataFrame:
+        """Read the local feed file, or an empty frame if it is missing/corrupt."""
+        if not path.exists():
+            return pd.DataFrame()
+        try:
+            return pd.read_parquet(path)
+        except Exception as e:
+            logger.warning(f"[Notifier] Local feed unreadable ({e}) — starting fresh")
+            return pd.DataFrame()
+
+    @staticmethod
+    def _merge_rows(frames: list[pd.DataFrame]) -> pd.DataFrame:
+        """
+        Combine feed frames, drop duplicates and sort oldest-first.
+
+        A row is identified by timestamp + level + message + ticker. Two
+        notifications matching on all four in the same microsecond are the same
+        event arriving twice, so keeping one loses nothing.
+        """
+        combined = pd.concat(frames, ignore_index=True, sort=False)
+        if combined.empty:
+            return combined
+
+        if "timestamp" in combined.columns:
+            combined["timestamp"] = pd.to_datetime(combined["timestamp"], utc=True)
+
+        key = [c for c in ("timestamp", "level", "message", "ticker") if c in combined.columns]
+        if key:
+            combined = combined.drop_duplicates(subset=key, keep="first")
+        if "timestamp" in combined.columns:
+            combined = combined.sort_values("timestamp")
+        return combined.reset_index(drop=True)
 
     # ── Telegram ──────────────────────────────────────────────────
 
