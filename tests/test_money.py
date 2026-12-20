@@ -543,13 +543,13 @@ class TestFlowsBetween:
             {"date": "2026-12-15", "net_amount": 200.0},
         )
 
-        assert flows_between(funding, dt.date(2026, 12, 13),
+        assert flows_between(funding, dt.date(2026, 12, 12),
                              dt.date(2026, 12, 20)) == pytest.approx(200.0)
 
-    def test_both_ends_of_the_window_are_included(self):
+    def test_the_opening_day_is_excluded_and_the_closing_day_included(self):
         """
-        The window's opening value is the equity from before its first day, so
-        money that arrives on that first day arrived inside the window.
+        Money that arrived on the day the opening value was recorded is already
+        inside that value. Counting it again is what doubled the all-time loss.
         """
         import datetime as dt
 
@@ -557,11 +557,16 @@ class TestFlowsBetween:
 
         funding = _funding({"date": "2026-12-13", "net_amount": 100.0})
 
+        # Opening value dated the 13th: that day's deposit is already in it.
         assert flows_between(funding, dt.date(2026, 12, 13),
-                             dt.date(2026, 12, 20)) == pytest.approx(100.0)
-        assert flows_between(funding, dt.date(2026, 12, 14),
                              dt.date(2026, 12, 20)) == pytest.approx(0.0)
-        assert flows_between(funding, dt.date(2026, 12, 10),
+        # Opening value dated the 12th: the deposit came after it.
+        assert flows_between(funding, dt.date(2026, 12, 12),
+                             dt.date(2026, 12, 20)) == pytest.approx(100.0)
+        # Closing day included, later days excluded.
+        assert flows_between(funding, dt.date(2026, 12, 12),
+                             dt.date(2026, 12, 13)) == pytest.approx(100.0)
+        assert flows_between(funding, dt.date(2026, 12, 12),
                              dt.date(2026, 12, 12)) == pytest.approx(0.0)
 
     def test_withdrawals_subtract(self):
@@ -574,7 +579,7 @@ class TestFlowsBetween:
             {"date": "2026-12-16", "activity_type": "CSW", "net_amount": -50.0},
         )
 
-        assert flows_between(funding, dt.date(2026, 12, 13),
+        assert flows_between(funding, dt.date(2026, 12, 12),
                              dt.date(2026, 12, 20)) == pytest.approx(150.0)
 
     def test_no_history_is_no_flows(self):
@@ -616,6 +621,7 @@ class TestWindowPerformance:
             start=dt.date(2026, 12, 13),
             end=dt.date(2026, 12, 14),
         )
+        assert window["opened"] == pytest.approx(1000.0)
 
         assert window["flows"] == pytest.approx(200.0)
         assert window["pnl"] == pytest.approx(100.0)   # 300 of the rise was new money
@@ -642,7 +648,7 @@ class TestWindowPerformance:
         window = window_performance(
             _history(("2026-06-10", 0.0), ("2026-06-11", 400.0),
                      ("2026-12-14", 500.0)),
-            funding=_funding({"date": "2026-06-10", "net_amount": 400.0}),
+            funding=_funding({"date": "2026-06-11", "net_amount": 400.0}),
         )
 
         assert window["opened"] == pytest.approx(0.0)
@@ -652,19 +658,70 @@ class TestWindowPerformance:
         assert window["pnl"] == pytest.approx(100.0)
         assert window["pnl_pct"] == pytest.approx(25.0)
 
-    def test_an_empty_window_reports_nothing_rather_than_zero(self):
+    def test_the_opening_deposit_is_not_subtracted_twice(self):
+        """
+        The bug: all time opened on the day the account was funded, so the
+        opening value already held the deposit — and the deposit was taken off
+        the result as well, roughly doubling the reported loss.
+        """
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-06-10", 500.0), ("2026-12-14", 450.0)),
+            funding=_funding({"date": "2026-06-10", "net_amount": 500.0}),
+        )
+
+        assert window["flows"] == pytest.approx(0.0)
+        assert window["pnl"] == pytest.approx(-50.0)       # not -550.0
+        assert window["pnl_pct"] == pytest.approx(-10.0)   # not -110.0
+
+    def test_a_window_with_no_trading_falls_back_to_the_last_recorded_day(self):
+        """
+        A weekend "1 day" used to render an empty panel, which read as broken.
+        It now reports the most recent day the broker has, and says so.
+        """
         import datetime as dt
 
         from dashboard.money import window_performance
 
         window = window_performance(
-            _history(("2026-06-10", 400.0)),
-            start=dt.date(2026, 12, 13), end=dt.date(2026, 12, 20),
+            _history(("2026-12-17", 1000.0), ("2026-12-18", 1020.0)),
+            funding=_funding(),
+            start=dt.date(2026, 12, 19),   # Saturday
+            end=dt.date(2026, 12, 20),     # Sunday
+        )
+
+        assert window["in_window"] is False
+        assert window["as_of"] == dt.date(2026, 12, 18)
+        assert window["opened"] == pytest.approx(1000.0)
+        assert window["closed"] == pytest.approx(1020.0)
+        assert window["pnl"] == pytest.approx(20.0)
+        assert window["days"] == 0
+
+    def test_a_window_with_trading_is_marked_as_such(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-17", 1000.0), ("2026-12-18", 1020.0)),
+            start=dt.date(2026, 12, 18), end=dt.date(2026, 12, 18),
+        )
+
+        assert window["in_window"] is True
+        assert window["as_of"] == dt.date(2026, 12, 18)
+
+    def test_a_window_entirely_before_the_history_has_nothing_to_show(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-17", 1000.0)),
+            start=dt.date(2026, 1, 1), end=dt.date(2026, 1, 31),
         )
 
         assert window["closed"] is None
-        assert window["pnl"] is None
-        assert window["points"].empty
 
     def test_no_history_at_all(self):
         from dashboard.money import window_performance
@@ -735,6 +792,19 @@ class TestPeriodLines:
 
         assert any("trading day" in line
                    for line in period_lines(self._window(), "7 days"))
+
+    def test_a_shut_market_is_explained_and_dated(self):
+        import datetime as dt
+
+        from dashboard.views.today import period_lines
+
+        window = self._window(
+            start=dt.date(2026, 12, 19), end=dt.date(2026, 12, 20),
+        )
+        lines = " ".join(period_lines(window, "1 day"))
+
+        assert "Nothing traded in this window" in lines
+        assert "14 Dec" in lines      # the last day the stub history holds
 
 
 # ── 8. The positions table ────────────────────────────────────────
@@ -907,3 +977,70 @@ class TestPortfolioHistoryCall:
         request = trading.get_portfolio_history.call_args[0][0]
         assert request.start.date() == dt.date(2026, 12, 13)
         assert request.period is None
+
+
+class TestHistoryLookback:
+    """
+    The window's opening value is the day before it starts, so the fetch has to
+    reach back past the window — a Monday window must see over the weekend.
+    Without this, "1 day" measured from its own only data point and read as no
+    change at all.
+    """
+
+    def _fake_client(self, calls):
+        class _Fake:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def get_portfolio_history(self, period=None, timeframe="1D",
+                                      start=None, end=None):
+                calls.append({"period": period, "start": start, "end": end})
+                return pd.DataFrame()
+
+        return _Fake
+
+    def test_the_fetch_starts_before_the_window(self, monkeypatch):
+        import datetime as dt
+
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.views.today import _BASELINE_LOOKBACK_DAYS, _load_history
+
+        calls: list = []
+        monkeypatch.setattr(alpaca_module, "AlpacaClient", self._fake_client(calls))
+
+        start, end = dt.date(2026, 12, 14), dt.date(2026, 12, 20)
+        _load_history.clear()
+        _load_history(start, end)
+
+        assert calls, "no history was requested"
+        assert calls[0]["start"] == start - dt.timedelta(days=_BASELINE_LOOKBACK_DAYS)
+        assert calls[0]["end"] == end
+        assert _BASELINE_LOOKBACK_DAYS >= 4, "must reach over a long weekend"
+
+    def test_all_time_asks_for_everything(self, monkeypatch):
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.views.today import _load_history
+
+        calls: list = []
+        monkeypatch.setattr(alpaca_module, "AlpacaClient", self._fake_client(calls))
+
+        _load_history.clear()
+        _load_history(None, None)
+
+        assert calls[0]["period"] == "all"
+        assert calls[0]["start"] is None
+
+    def test_a_broken_broker_call_gives_an_empty_frame(self, monkeypatch):
+        import datetime as dt
+
+        import src.ingestion.alpaca_client as alpaca_module
+        from dashboard.views.today import _load_history
+
+        class _Broken:
+            def __init__(self, *_a, **_k):
+                raise RuntimeError("no")
+
+        monkeypatch.setattr(alpaca_module, "AlpacaClient", _Broken)
+        _load_history.clear()
+
+        assert _load_history(dt.date(2026, 12, 14), dt.date(2026, 12, 20)).empty

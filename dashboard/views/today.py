@@ -274,15 +274,34 @@ def _load_funding() -> pd.DataFrame:
         return pd.DataFrame()
 
 
+# Extra days fetched before a window, so there is a day to measure from. A
+# window's opening value is the equity the day BEFORE it starts, and a Monday
+# window needs to reach back over a weekend to find one.
+_BASELINE_LOOKBACK_DAYS = 10
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_history(start, end) -> pd.DataFrame:
-    """Account equity over time. start None means everything the broker has."""
+    """
+    Account equity over time, reaching a little before the window.
+
+    The extra days are what window_performance() measures from; it filters the
+    window itself, so they never appear in the figures or the chart. Without
+    them a window that opens after a quiet stretch has nothing to open against
+    and reads as no change at all.
+    """
     try:
+        from datetime import timedelta as _timedelta
+
         from src.ingestion.alpaca_client import AlpacaClient
         client = AlpacaClient()
         if start is None:
             return client.get_portfolio_history(period="all", timeframe="1D")
-        return client.get_portfolio_history(start=start, end=end, timeframe="1D")
+        return client.get_portfolio_history(
+            start=start - _timedelta(days=_BASELINE_LOOKBACK_DAYS),
+            end=end,
+            timeframe="1D",
+        )
     except Exception:
         return pd.DataFrame()
 
@@ -705,7 +724,8 @@ def _render_period(funding: pd.DataFrame) -> None:
     cols[1].metric(
         "Started at",
         _fmt_money(window["opened"]),
-        help="Account value the day before the window opened.",
+        help="Account value the day before the window opened — what the result "
+             "is measured against.",
     )
     cols[2].metric(
         f"{BENCHMARK} over the same window",
@@ -735,9 +755,17 @@ def period_lines(window: dict, label: str) -> list[str]:
             "not counted as profit."
         )
 
-    days = window.get("days") or 0
-    if days:
-        lines.append(f"{days} trading day{'s' if days != 1 else ''} of data.")
+    if not window.get("in_window"):
+        as_of = window.get("as_of")
+        when = f" ({as_of:%d %b})" if as_of is not None else ""
+        lines.append(
+            "Nothing traded in this window — the market was shut. The figures "
+            f"are the last recorded day{when}."
+        )
+    else:
+        days = window.get("days") or 0
+        if days:
+            lines.append(f"{days} trading day{'s' if days != 1 else ''} of data.")
 
     if window.get("pnl_pct") is None and window.get("pnl") is not None:
         lines.append(
