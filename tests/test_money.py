@@ -467,3 +467,443 @@ class TestFundingHistoryCall:
         _path, params = trading.get.call_args[0]
         assert "CSD" in params["activity_types"]
         assert "CSW" in params["activity_types"]
+
+
+# ── 7. A window of time ───────────────────────────────────────────
+#
+# "How did I do last week" is a different question from "how am I doing", and
+# answering it means taking out any money paid in or taken out during the week,
+# or a deposit reads as a profit.
+
+
+def _history(*pairs):
+    """(date string, equity) pairs, as the broker's history comes back."""
+    import datetime as dt
+
+    if not pairs:
+        return pd.DataFrame()
+    return pd.DataFrame([{
+        "date": dt.date.fromisoformat(day),
+        "equity": equity,
+        "profit_loss": 0.0,
+    } for day, equity in pairs])
+
+
+class TestPeriodBounds:
+
+    def test_the_presets_cover_what_the_picker_offers(self):
+        from dashboard.money import PERIODS
+
+        labels = [label for label, _ in PERIODS]
+        assert labels == ["1 day", "7 days", "30 days", "3 months",
+                          "Year to date", "All time", "Custom"]
+
+    def test_day_counts(self):
+        import datetime as dt
+
+        from dashboard.money import period_bounds
+
+        today = dt.date(2026, 12, 20)
+        assert period_bounds("7 days", today) == (dt.date(2026, 12, 13), today)
+        assert period_bounds("30 days", today) == (dt.date(2026, 11, 20), today)
+
+    def test_year_to_date_starts_in_january(self):
+        import datetime as dt
+
+        from dashboard.money import period_bounds
+
+        start, end = period_bounds("Year to date", dt.date(2026, 12, 20))
+        assert start == dt.date(2026, 1, 1)
+        assert end == dt.date(2026, 12, 20)
+
+    def test_all_time_has_no_start(self):
+        import datetime as dt
+
+        from dashboard.money import period_bounds
+
+        assert period_bounds("All time", dt.date(2026, 12, 20))[0] is None
+
+    def test_an_unknown_label_does_not_raise(self):
+        import datetime as dt
+
+        from dashboard.money import period_bounds
+
+        assert period_bounds("nonsense", dt.date(2026, 12, 20))[0] is None
+
+
+class TestFlowsBetween:
+
+    def test_only_deposits_inside_the_window_count(self):
+        import datetime as dt
+
+        from dashboard.money import flows_between
+
+        funding = _funding(
+            {"date": "2026-06-10", "net_amount": 500.0},
+            {"date": "2026-12-15", "net_amount": 200.0},
+        )
+
+        assert flows_between(funding, dt.date(2026, 12, 13),
+                             dt.date(2026, 12, 20)) == pytest.approx(200.0)
+
+    def test_both_ends_of_the_window_are_included(self):
+        """
+        The window's opening value is the equity from before its first day, so
+        money that arrives on that first day arrived inside the window.
+        """
+        import datetime as dt
+
+        from dashboard.money import flows_between
+
+        funding = _funding({"date": "2026-12-13", "net_amount": 100.0})
+
+        assert flows_between(funding, dt.date(2026, 12, 13),
+                             dt.date(2026, 12, 20)) == pytest.approx(100.0)
+        assert flows_between(funding, dt.date(2026, 12, 14),
+                             dt.date(2026, 12, 20)) == pytest.approx(0.0)
+        assert flows_between(funding, dt.date(2026, 12, 10),
+                             dt.date(2026, 12, 12)) == pytest.approx(0.0)
+
+    def test_withdrawals_subtract(self):
+        import datetime as dt
+
+        from dashboard.money import flows_between
+
+        funding = _funding(
+            {"date": "2026-12-15", "net_amount": 200.0},
+            {"date": "2026-12-16", "activity_type": "CSW", "net_amount": -50.0},
+        )
+
+        assert flows_between(funding, dt.date(2026, 12, 13),
+                             dt.date(2026, 12, 20)) == pytest.approx(150.0)
+
+    def test_no_history_is_no_flows(self):
+        from dashboard.money import flows_between
+
+        assert flows_between(None, None, None) == 0.0
+        assert flows_between(pd.DataFrame(), None, None) == 0.0
+
+
+class TestWindowPerformance:
+
+    def test_the_baseline_is_the_day_before_the_window(self):
+        """Otherwise the window's first day's move is silently thrown away."""
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-12", 1000.0), ("2026-12-13", 1050.0),
+                     ("2026-12-14", 1100.0)),
+            funding=_funding(),
+            start=dt.date(2026, 12, 13),
+            end=dt.date(2026, 12, 14),
+        )
+
+        assert window["opened"] == pytest.approx(1000.0)
+        assert window["closed"] == pytest.approx(1100.0)
+        assert window["pnl"] == pytest.approx(100.0)
+        assert window["pnl_pct"] == pytest.approx(10.0)
+
+    def test_a_deposit_inside_the_window_is_not_profit(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-12", 1000.0), ("2026-12-14", 1300.0)),
+            funding=_funding({"date": "2026-12-13", "net_amount": 200.0}),
+            start=dt.date(2026, 12, 13),
+            end=dt.date(2026, 12, 14),
+        )
+
+        assert window["flows"] == pytest.approx(200.0)
+        assert window["pnl"] == pytest.approx(100.0)   # 300 of the rise was new money
+        assert window["pnl_pct"] == pytest.approx(10.0)
+
+    def test_a_withdrawal_inside_the_window_is_not_a_loss(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-12", 1000.0), ("2026-12-14", 950.0)),
+            funding=_funding({"date": "2026-12-13", "activity_type": "CSW",
+                              "net_amount": -100.0}),
+            start=dt.date(2026, 12, 13),
+            end=dt.date(2026, 12, 14),
+        )
+
+        assert window["pnl"] == pytest.approx(50.0)
+
+    def test_without_a_start_the_first_point_opens_the_window(self):
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-06-10", 0.0), ("2026-06-11", 400.0),
+                     ("2026-12-14", 500.0)),
+            funding=_funding({"date": "2026-06-10", "net_amount": 400.0}),
+        )
+
+        assert window["opened"] == pytest.approx(0.0)
+        assert window["closed"] == pytest.approx(500.0)
+        # The account started empty, so the money paid in is the base.
+        assert window["base"] == pytest.approx(400.0)
+        assert window["pnl"] == pytest.approx(100.0)
+        assert window["pnl_pct"] == pytest.approx(25.0)
+
+    def test_an_empty_window_reports_nothing_rather_than_zero(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-06-10", 400.0)),
+            start=dt.date(2026, 12, 13), end=dt.date(2026, 12, 20),
+        )
+
+        assert window["closed"] is None
+        assert window["pnl"] is None
+        assert window["points"].empty
+
+    def test_no_history_at_all(self):
+        from dashboard.money import window_performance
+
+        for empty in (None, pd.DataFrame()):
+            assert window_performance(empty)["pnl"] is None
+
+    def test_the_points_are_the_window_only(self):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        window = window_performance(
+            _history(("2026-12-10", 900.0), ("2026-12-13", 1000.0),
+                     ("2026-12-14", 1100.0)),
+            start=dt.date(2026, 12, 13), end=dt.date(2026, 12, 14),
+        )
+
+        assert window["days"] == 2
+        assert list(window["points"]["equity"]) == [1000.0, 1100.0]
+
+
+class TestPeriodLines:
+
+    def _window(self, **over):
+        import datetime as dt
+
+        from dashboard.money import window_performance
+
+        base = dict(
+            history=_history(("2026-12-12", 1000.0), ("2026-12-14", 1100.0)),
+            funding=_funding(),
+            start=dt.date(2026, 12, 13),
+            end=dt.date(2026, 12, 14),
+        )
+        base.update(over)
+        return window_performance(**base)
+
+    def test_it_names_money_paid_in_during_the_window(self):
+        from dashboard.views.today import period_lines
+
+        window = self._window(
+            funding=_funding({"date": "2026-12-13", "net_amount": 200.0})
+        )
+        lines = " ".join(period_lines(window, "7 days"))
+
+        assert "paid in" in lines and "not counted as profit" in lines
+
+    def test_it_names_money_taken_out(self):
+        from dashboard.views.today import period_lines
+
+        window = self._window(
+            funding=_funding({"date": "2026-12-13", "activity_type": "CSW",
+                              "net_amount": -100.0})
+        )
+
+        assert any("taken out" in line for line in period_lines(window, "7 days"))
+
+    def test_a_quiet_window_says_nothing_about_flows(self):
+        from dashboard.views.today import period_lines
+
+        lines = " ".join(period_lines(self._window(), "7 days"))
+
+        assert "paid in" not in lines and "taken out" not in lines
+
+    def test_it_says_how_many_trading_days_it_had(self):
+        from dashboard.views.today import period_lines
+
+        assert any("trading day" in line
+                   for line in period_lines(self._window(), "7 days"))
+
+
+# ── 8. The positions table ────────────────────────────────────────
+
+
+class TestPositionsTable:
+
+    def _rows(self):
+        from dashboard.views.today import position_rows
+
+        frame = pd.DataFrame([{
+            "ticker": "AAA", "qty": 2.5, "avg_entry_price": 40.0,
+            "current_price": 50.0, "market_value": 125.0,
+            "unrealized_pl": 25.0, "unrealized_plpc": 0.25, "side": "long",
+        }, {
+            "ticker": "BBB", "qty": 3.0, "avg_entry_price": 20.0,
+            "current_price": 18.0, "market_value": 54.0,
+            "unrealized_pl": -6.0, "unrealized_plpc": -0.1, "side": "long",
+        }])
+        return position_rows(frame, trailing={"BBB": {"stop_price": 17.0}})
+
+    def test_rows_carry_what_was_paid_the_value_and_the_money_result(self):
+        rows = {r["ticker"]: r for r in self._rows()}
+
+        assert rows["AAA"]["entry"] == pytest.approx(40.0)
+        assert rows["AAA"]["value"] == pytest.approx(125.0)
+        assert rows["AAA"]["pnl"] == pytest.approx(25.0)
+        assert rows["BBB"]["pnl"] == pytest.approx(-6.0)
+
+    def test_value_and_result_are_derived_when_the_broker_omits_them(self):
+        from dashboard.views.today import position_rows
+
+        rows = position_rows(pd.DataFrame([{
+            "ticker": "AAA", "qty": 2.0, "avg_entry_price": 40.0,
+            "current_price": 50.0,
+        }]))
+
+        assert rows[0]["value"] == pytest.approx(100.0)
+        assert rows[0]["pnl"] == pytest.approx(20.0)
+
+    def test_the_columns_read_left_to_right_as_a_sentence(self):
+        from dashboard.views.today import positions_table
+
+        table = positions_table(self._rows())
+
+        assert list(table.columns) == [
+            "Ticker", "Shares", "Paid", "Price", "Value", "P&L", "P&L %",
+            "Stop", "To stop", "Target", "To target",
+        ]
+
+    def test_fractional_shares_are_cut_to_two_places(self):
+        from dashboard.views.today import positions_table
+
+        table = positions_table(self._rows())
+        shares = dict(zip(table["Ticker"], table["Shares"]))
+
+        assert shares["AAA"] == "2.50"
+        assert shares["BBB"] == "3"      # a whole number stays whole
+
+    def test_money_results_carry_their_sign(self):
+        from dashboard.views.today import positions_table
+
+        table = positions_table(self._rows())
+        pnl = dict(zip(table["Ticker"], table["P&L"]))
+
+        assert pnl["AAA"].startswith("+")
+        assert pnl["BBB"].startswith("−")
+
+    def test_an_unknown_figure_is_a_dash_not_a_zero(self):
+        from dashboard.views.today import position_rows, positions_table
+
+        table = positions_table(position_rows(pd.DataFrame([{
+            "ticker": "AAA", "qty": None, "current_price": None,
+        }])))
+
+        assert table["Shares"].iloc[0] == "—"
+        assert table["Paid"].iloc[0] == "—"
+        assert table["P&L"].iloc[0] == "—"
+
+    def test_an_empty_table_is_empty(self):
+        from dashboard.views.today import positions_table
+
+        assert positions_table([]).empty
+
+    @pytest.mark.parametrize("text,expected_colour", [
+        ("+$10.00", "gain"), ("−$10.00", "loss"), ("-$10.00", "loss"),
+        ("—", "none"), ("$10.00", "none"),
+    ])
+    def test_gains_are_green_and_losses_red(self, text, expected_colour):
+        from dashboard.views.today import GAIN_COLOUR, LOSS_COLOUR, sign_colour
+
+        style = sign_colour(text)
+        assert style == {"gain": GAIN_COLOUR, "loss": LOSS_COLOUR,
+                         "none": ""}[expected_colour]
+
+    def test_only_the_result_columns_are_coloured(self):
+        """Price and stop are facts, not outcomes; colour would mislead."""
+        from dashboard.views.today import SIGNED_COLUMNS, style_positions
+
+        styled = style_positions(positions_table_for_style())
+
+        assert set(SIGNED_COLUMNS) == {"P&L", "P&L %"}
+        assert list(styled.data.columns) == list(positions_table_for_style().columns)
+
+
+def positions_table_for_style() -> pd.DataFrame:
+    from dashboard.views.today import position_rows, positions_table
+
+    return positions_table(position_rows(pd.DataFrame([{
+        "ticker": "AAA", "qty": 1.0, "avg_entry_price": 10.0,
+        "current_price": 11.0, "market_value": 11.0, "unrealized_pl": 1.0,
+        "unrealized_plpc": 0.1, "side": "long",
+    }])))
+
+
+class TestPortfolioHistoryCall:
+    """AlpacaClient.get_portfolio_history() against a fake client. No network."""
+
+    def _client(self, history):
+        from unittest.mock import MagicMock
+
+        from src.ingestion.alpaca_client import AlpacaClient
+
+        client = AlpacaClient.__new__(AlpacaClient)
+        trading = MagicMock()
+        trading.get_portfolio_history.return_value = history
+        client._trading_client = trading
+        return client, trading
+
+    def test_empty_days_are_dropped(self):
+        """The broker reports days it has nothing for as zero."""
+        import datetime as dt
+        from types import SimpleNamespace
+
+        stamps = [int(dt.datetime(2026, 12, d, 12, 0).timestamp()) for d in (12, 13, 14)]
+        client, _ = self._client(SimpleNamespace(
+            timestamp=stamps, equity=[1000.0, 0.0, 1100.0],
+            profit_loss=[0.0, 0.0, 100.0],
+        ))
+
+        frame = client.get_portfolio_history()
+
+        assert len(frame) == 2
+        assert list(frame["equity"]) == [1000.0, 1100.0]
+
+    def test_no_history_is_an_empty_frame(self):
+        from types import SimpleNamespace
+
+        client, _ = self._client(SimpleNamespace(timestamp=[], equity=[],
+                                                 profit_loss=[]))
+
+        assert client.get_portfolio_history().empty
+
+    def test_a_failure_returns_empty_rather_than_raising(self):
+        client, trading = self._client(None)
+        trading.get_portfolio_history.side_effect = RuntimeError("no")
+
+        assert client.get_portfolio_history().empty
+
+    def test_a_custom_window_is_asked_for_by_date(self):
+        import datetime as dt
+        from types import SimpleNamespace
+
+        client, trading = self._client(SimpleNamespace(timestamp=[], equity=[],
+                                                       profit_loss=[]))
+
+        client.get_portfolio_history(start=dt.date(2026, 12, 13),
+                                     end=dt.date(2026, 12, 20))
+
+        request = trading.get_portfolio_history.call_args[0][0]
+        assert request.start.date() == dt.date(2026, 12, 13)
+        assert request.period is None

@@ -47,6 +47,9 @@ CANDIDATE_LIMIT = 5
 # both its starting and current price can be read.
 BENCHMARK = "SPY"
 
+# Where the chosen window lives between reruns.
+_PERIOD_KEY = "today_period"
+
 
 # ── Shaping ───────────────────────────────────────────────────────
 
@@ -60,6 +63,17 @@ def _pct_gap(frm: float, to: float, base: float) -> Optional[float]:
         return (float(to) - float(frm)) / base * 100.0
     except (TypeError, ValueError):
         return None
+
+
+def _number(value) -> Optional[float]:
+    """Read a number, or None when it cannot be read."""
+    try:
+        if value is None:
+            return None
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out else None  # NaN fails this test
 
 
 def position_rows(
@@ -76,10 +90,10 @@ def position_rows(
         take_profits: Take-profit targets, keyed by ticker.
 
     Returns:
-        List of dicts: ticker, qty, price, pnl_pct, stop, to_stop_pct, target,
-        to_target_pct, near_stop, unprotected. Values that cannot be computed
-        are None, never 0 — "no stop recorded" and "stop at zero" are different
-        things.
+        List of dicts: ticker, qty, entry, price, value, pnl, pnl_pct, stop,
+        to_stop_pct, target, to_target_pct, near_stop, unprotected. Values that
+        cannot be computed are None, never 0 — "no stop recorded" and "stop at
+        zero" are different things.
     """
     if positions is None or not isinstance(positions, pd.DataFrame) or positions.empty:
         return []
@@ -109,13 +123,26 @@ def position_rows(
         except (TypeError, ValueError):
             pnl_pct = None
 
+        qty = _number(position.get("qty"))
+        entry = _number(position.get("avg_entry_price"))
+        value = _number(position.get("market_value"))
+        if value is None and qty is not None and price is not None:
+            value = qty * price
+
+        pnl = _number(position.get("unrealized_pl"))
+        if pnl is None and value is not None and qty is not None and entry is not None:
+            pnl = value - qty * entry
+
         to_stop = _pct_gap(stop, price, price) if (stop and price) else None
         to_target = _pct_gap(price, target, price) if (target and price) else None
 
         rows.append({
             "ticker":        ticker,
-            "qty":           position.get("qty"),
+            "qty":           qty,
+            "entry":         entry,
             "price":         price,
+            "value":         value,
+            "pnl":           pnl,
             "pnl_pct":       pnl_pct,
             "stop":          float(stop) if stop else None,
             "to_stop_pct":   to_stop,
@@ -247,6 +274,62 @@ def _load_funding() -> pd.DataFrame:
         return pd.DataFrame()
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_history(start, end) -> pd.DataFrame:
+    """Account equity over time. start None means everything the broker has."""
+    try:
+        from src.ingestion.alpaca_client import AlpacaClient
+        client = AlpacaClient()
+        if start is None:
+            return client.get_portfolio_history(period="all", timeframe="1D")
+        return client.get_portfolio_history(start=start, end=end, timeframe="1D")
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _load_benchmark_window_pct(start, end, ticker: str) -> Optional[float]:
+    """
+    What the benchmark did between two dates, or None.
+
+    Tries stored history first and falls back to the broker's recent bars, since
+    the stored file stops wherever the last data sync left it. The closing price
+    is the latest quote when the window runs to today.
+    """
+    try:
+        from datetime import date as _date
+
+        from dashboard.money import benchmark_return
+        from src.config import get_config
+        from src.ingestion.alpaca_client import AlpacaClient
+        from src.ingestion.storage import ParquetStore
+
+        def _price_on(bars: pd.DataFrame, when) -> Optional[float]:
+            if bars is None or bars.empty or "timestamp" not in bars.columns:
+                return None
+            days = pd.to_datetime(bars["timestamp"], utc=True).dt.date
+            upto = bars[days <= when]
+            return float(upto.iloc[-1]["close"]) if not upto.empty else None
+
+        stored = ParquetStore(get_config().data.storage_path).load_ohlcv(ticker)
+        client = AlpacaClient()
+
+        start_price = _price_on(stored, start) if start else None
+        if start_price is None and start:
+            span = (_date.today() - start).days + 5
+            start_price = _price_on(client.get_recent_bars(ticker, days=span), start)
+        if start_price is None:
+            return None
+
+        if end is None or end >= _date.today():
+            end_price = client.get_latest_price(ticker)
+        else:
+            end_price = _price_on(stored, end)
+        return benchmark_return(start_price, end_price)
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _load_benchmark_pct(since: Optional[str], ticker: str) -> Optional[float]:
     """
@@ -323,6 +406,76 @@ def _fmt_pct(value: Optional[float]) -> str:
 
 def _fmt_price(value: Optional[float]) -> str:
     return "—" if value is None else f"${value:,.2f}"
+
+
+#: Columns whose text is coloured by its sign.
+SIGNED_COLUMNS = ("P&L", "P&L %")
+
+GAIN_COLOUR = "color: #16a34a"
+LOSS_COLOUR = "color: #dc2626"
+
+
+def _fmt_shares(value: Optional[float]) -> str:
+    """Share counts, with fractional holdings cut to two places."""
+    if value is None:
+        return "—"
+    if float(value).is_integer():
+        return f"{int(value):,}"
+    return f"{value:,.2f}"
+
+
+def positions_table(rows: list[dict]) -> pd.DataFrame:
+    """
+    The open-positions table, in the order the page shows it.
+
+    Each position reads left to right as a sentence: how many shares, what you
+    paid, what it is worth now, what that is in money and in percent, then how
+    far it is from being sold at either end.
+
+    Args:
+        rows: position_rows() output, already sorted nearest-stop-first.
+
+    Returns:
+        DataFrame of formatted strings — an empty one when there are no rows.
+    """
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame([{
+        "Ticker":    r["ticker"],
+        "Shares":    _fmt_shares(r.get("qty")),
+        "Paid":      _fmt_price(r.get("entry")),
+        "Price":     _fmt_price(r["price"]),
+        "Value":     _fmt_price(r.get("value")),
+        "P&L":       _fmt_signed_money(r.get("pnl")),
+        "P&L %":     _fmt_pct(r["pnl_pct"]),
+        "Stop":      _fmt_price(r["stop"]),
+        "To stop":   _fmt_pct(r["to_stop_pct"]),
+        "Target":    _fmt_price(r["target"]),
+        "To target": _fmt_pct(r["to_target_pct"]),
+    } for r in rows])
+
+
+def sign_colour(text) -> str:
+    """Green for a gain, red for a loss, nothing for an unknown."""
+    value = str(text)
+    if value.startswith("+"):
+        return GAIN_COLOUR
+    if value.startswith("−") or value.startswith("-"):
+        return LOSS_COLOUR
+    return ""
+
+
+def style_positions(table: pd.DataFrame):
+    """Colour the two P&L columns by sign; everything else is left alone."""
+    if table is None or table.empty:
+        return table
+    columns = [c for c in SIGNED_COLUMNS if c in table.columns]
+    if not columns:
+        return table
+    try:
+        return table.style.map(sign_colour, subset=columns)
+    except Exception:  # pragma: no cover — older pandas
+        return table
 
 
 def _go(page: str, section: str) -> None:
@@ -475,6 +628,124 @@ def _render_money(open_now: bool) -> None:
     for line in money_lines(summary):
         st.caption(line)
 
+    _render_period(funding)
+
+
+def _period_choice() -> tuple[str, object, object]:
+    """
+    The window the reader picked: its label and its two dates.
+
+    Navigation and display only — picking a window reads data and changes
+    nothing, so the read-only gate does not apply.
+    """
+    from dashboard.money import PERIODS, period_bounds
+
+    labels = [label for label, _ in PERIODS]
+    if st.session_state.get(_PERIOD_KEY) not in labels:
+        st.session_state[_PERIOD_KEY] = "30 days"
+
+    if hasattr(st, "segmented_control"):
+        chosen = st.segmented_control(
+            "Period", labels, key=_PERIOD_KEY, label_visibility="collapsed",
+        )
+    else:  # pragma: no cover — older Streamlit
+        chosen = st.radio(
+            "Period", labels, key=_PERIOD_KEY, horizontal=True,
+            label_visibility="collapsed",
+        )
+    chosen = chosen or "30 days"
+
+    if chosen != "Custom":
+        start, end = period_bounds(chosen)
+        return chosen, start, end
+
+    from datetime import date as _date, timedelta as _timedelta
+
+    picked = st.date_input(
+        "Dates",
+        value=(_date.today() - _timedelta(days=30), _date.today()),
+        max_value=_date.today(),
+        key="today_period_dates",
+    )
+    if isinstance(picked, (list, tuple)) and len(picked) == 2:
+        return chosen, picked[0], picked[1]
+    # A half-finished range: wait for the second date rather than guess.
+    return chosen, None, None
+
+
+def _render_period(funding: pd.DataFrame) -> None:
+    """Profit or loss over a window the reader chooses, with an equity chart."""
+    from dashboard.money import window_performance
+
+    st.markdown("**Over a period**")
+    label, start, end = _period_choice()
+    if label == "Custom" and start is None:
+        st.caption("Pick both dates to see the result for that window.")
+        return
+
+    window = window_performance(_load_history(start, end), funding, start, end)
+    if window["closed"] is None:
+        st.caption(
+            "The broker has no equity history for this window yet — try a "
+            "longer one."
+        )
+        return
+
+    bench = _load_benchmark_window_pct(start, end, BENCHMARK)
+
+    cols = st.columns(3)
+    cols[0].metric(
+        f"Profit / loss ({label.lower()})",
+        _fmt_signed_money(window["pnl"]),
+        delta=(None if window["pnl_pct"] is None
+               else f"{window['pnl_pct']:+.1f}%"),
+        help="Change in account value over the window, with deposits and "
+             "withdrawals inside it taken out.",
+    )
+    cols[1].metric(
+        "Started at",
+        _fmt_money(window["opened"]),
+        help="Account value the day before the window opened.",
+    )
+    cols[2].metric(
+        f"{BENCHMARK} over the same window",
+        "—" if bench is None else f"{bench:+.1f}%",
+        delta=(None if (bench is None or window["pnl_pct"] is None)
+               else f"{window['pnl_pct'] - bench:+.1f} pts"),
+        help="Buying and holding the benchmark instead, over the same dates.",
+    )
+
+    points = window["points"]
+    if points is not None and len(points) > 1:
+        st.line_chart(points.set_index("date")["equity"], height=180)
+
+    for line in period_lines(window, label):
+        st.caption(line)
+
+
+def period_lines(window: dict, label: str) -> list[str]:
+    """The sentences under the window figures."""
+    lines: list[str] = []
+
+    flows = window.get("flows") or 0.0
+    if flows:
+        direction = "paid in" if flows > 0 else "taken out"
+        lines.append(
+            f"{_fmt_money(abs(flows))} was {direction} during this window and is "
+            "not counted as profit."
+        )
+
+    days = window.get("days") or 0
+    if days:
+        lines.append(f"{days} trading day{'s' if days != 1 else ''} of data.")
+
+    if window.get("pnl_pct") is None and window.get("pnl") is not None:
+        lines.append(
+            "The account held nothing at the start of this window, so there is "
+            "no percentage to compare against."
+        )
+    return lines
+
 
 def bot_data_label(state: dict) -> str:
     """Short value for the "Bot data" metric, from a freshness() result."""
@@ -532,17 +803,11 @@ def render_today_page() -> None:
         if near:
             st.warning(f"Close to the stop: {', '.join(near)}")
 
-        table = pd.DataFrame([{
-            "Ticker":     r["ticker"],
-            "Qty":        r["qty"],
-            "Price":      _fmt_price(r["price"]),
-            "P&L":        _fmt_pct(r["pnl_pct"]),
-            "Stop":       _fmt_price(r["stop"]),
-            "To stop":    _fmt_pct(r["to_stop_pct"]),
-            "Target":     _fmt_price(r["target"]),
-            "To target":  _fmt_pct(r["to_target_pct"]),
-        } for r in rows])
-        st.dataframe(table, use_container_width=True, hide_index=True)
+        st.dataframe(
+            style_positions(positions_table(rows)),
+            use_container_width=True,
+            hide_index=True,
+        )
         st.caption(
             "“To stop” is how far price can fall before the trailing stop "
             "triggers; “To target” how far it must rise to hit the take-profit. "
