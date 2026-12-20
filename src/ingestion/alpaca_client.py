@@ -84,6 +84,63 @@ class AlpacaClient:
         }
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=8))
+    def get_portfolio_history(
+        self,
+        period: Optional[str] = "1M",
+        timeframe: str = "1D",
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> pd.DataFrame:
+        """
+        Account equity over time, as the broker recorded it.
+
+        Args:
+            period:    Alpaca period string ("1D", "1W", "1M", "3M", "1A", "all").
+                       Ignored when start is given.
+            timeframe: Bar size ("1Min", "5Min", "15Min", "1H", "1D").
+            start:     First day to report, for a custom window.
+            end:       Last day to report; defaults to today when start is given.
+
+        Returns:
+            DataFrame with date, equity and profit_loss, oldest first, with the
+            broker's empty days dropped. Empty when the call fails — the caller
+            shows no chart rather than a wrong one.
+        """
+        try:
+            from alpaca.trading.requests import GetPortfolioHistoryRequest
+
+            if start is not None:
+                request = GetPortfolioHistoryRequest(
+                    start=start, end=end or date.today(), timeframe=timeframe,
+                )
+            else:
+                request = GetPortfolioHistoryRequest(period=period, timeframe=timeframe)
+
+            history = self._trading_client.get_portfolio_history(request)
+            stamps = list(getattr(history, "timestamp", None) or [])
+            equity = list(getattr(history, "equity", None) or [])
+            if not stamps or not equity:
+                return pd.DataFrame()
+
+            profit = list(getattr(history, "profit_loss", None) or [None] * len(stamps))
+            rows = []
+            for i, stamp in enumerate(stamps):
+                value = equity[i] if i < len(equity) else None
+                if not value:  # the broker reports empty days as 0 or None
+                    continue
+                rows.append({
+                    "date": datetime.fromtimestamp(stamp).date(),
+                    "equity": float(value),
+                    "profit_loss": float(profit[i] or 0.0) if i < len(profit) else 0.0,
+                })
+            if not rows:
+                return pd.DataFrame()
+            return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+        except Exception as e:
+            logger.warning(f"Could not fetch portfolio history: {e}")
+            return pd.DataFrame()
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=8))
     def get_funding_history(self, max_pages: int = 10) -> pd.DataFrame:
         """
         Cash paid into and taken out of the account.
