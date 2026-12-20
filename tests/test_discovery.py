@@ -4,7 +4,7 @@ tests/test_discovery.py — Tests for the Dynamic Universe Discovery feature.
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 from unittest.mock import MagicMock, patch, PropertyMock
@@ -1215,13 +1215,19 @@ class TestShadowHoldBack:
 
         assert _shadow_log(tmp_path).load_all().empty
 
-    def test_shadow_defaults_are_off(self):
-        """Neither shadow setting is on by default."""
+    def test_shadow_defaults_are_safe(self):
+        """
+        Recording is off by default, but every evidence-based source is shadowed
+        by default: enabling one starts it recording, not trading, until it is
+        taken off the list deliberately.
+        """
         from src.config import DiscoveryConfig
 
         d = DiscoveryConfig()
         assert d.shadow_log_enabled is False
-        assert d.shadow_sources == []
+        assert set(d.shadow_sources) == {"earnings", "strength", "ipo"}
+        # The sources that have always traded are not held back.
+        assert not {"news", "movers", "reddit"} & set(d.shadow_sources)
 
 
 class TestShadowLog:
@@ -1447,3 +1453,496 @@ class TestShadowReportSummary:
 
         after = _shadow_log(tmp_path).load_all()
         assert len(after) == len(before)
+
+
+# ── TestStrengthUniverse ──────────────────────────────────────────────────────
+#
+# The wide scan list: built from one Polygon grouped-daily call, cached on disk,
+# rebuilt when stale. Never hits the network in these tests.
+
+class _Agg:
+    """Stand-in for a Polygon grouped-daily agg row."""
+    def __init__(self, ticker, close, volume):
+        self.ticker, self.close, self.volume = ticker, close, volume
+
+
+def _fake_polygon(rows, fail: bool = False):
+    client = MagicMock()
+    if fail:
+        client._client.get_grouped_daily_aggs.side_effect = RuntimeError("api down")
+    else:
+        client._client.get_grouped_daily_aggs.return_value = iter(rows)
+    return client
+
+
+def _universe(tmp_path: Path, rows=None, fail: bool = False, **kwargs):
+    from src.discovery.universe_lists import StrengthUniverse
+    kwargs.setdefault("path", str(tmp_path / "universe" / "strength_universe.txt"))
+    kwargs.setdefault("max_tickers", 3)
+    kwargs.setdefault("refresh_days", 30)
+    return StrengthUniverse(polygon_client=_fake_polygon(rows or [], fail), **kwargs)
+
+
+class TestStrengthUniverse:
+
+    def test_ranks_by_dollar_volume(self, tmp_path: Path):
+        """The list is the most liquid names, highest turnover first."""
+        u = _universe(tmp_path, rows=[
+            _Agg("AAA", 10.0, 1_000),       # 10k
+            _Agg("BBB", 100.0, 1_000),      # 100k
+            _Agg("CCC", 50.0, 10_000),      # 500k
+            _Agg("DDD", 1.0, 1_000),        # 1k
+        ])
+        assert u.refresh() == ["CCC", "BBB", "AAA"]
+
+    def test_respects_max_tickers(self, tmp_path: Path):
+        u = _universe(tmp_path, max_tickers=2,
+                      rows=[_Agg(t, 10.0, 1_000 * i) for i, t in enumerate("ABCDE", start=1)])
+        assert len(u.refresh()) == 2
+
+    def test_excludes_non_common_shares(self, tmp_path: Path):
+        """Warrants, units and anything with a digit or dot are dropped."""
+        u = _universe(tmp_path, max_tickers=10, rows=[
+            _Agg("AAA", 10.0, 10_000),
+            _Agg("FVNNU", 10.0, 90_000),   # unit
+            _Agg("BIAFW", 10.0, 90_000),   # warrant
+            _Agg("BRK.B", 10.0, 90_000),   # dot
+            _Agg("T00", 10.0, 90_000),     # digits
+        ])
+        assert u.refresh() == ["AAA"]
+
+    def test_skips_rows_with_missing_or_bad_fields(self, tmp_path: Path):
+        u = _universe(tmp_path, max_tickers=10, rows=[
+            _Agg("AAA", 10.0, 10_000),
+            _Agg("", 10.0, 10_000),
+            _Agg("BBB", None, 10_000),
+            _Agg("CCC", 10.0, None),
+            _Agg("DDD", 0.0, 10_000),      # zero turnover
+            _Agg("EEE", "junk", 10_000),
+        ])
+        assert u.refresh() == ["AAA"]
+
+    def test_writes_and_reads_back_the_cache(self, tmp_path: Path):
+        u = _universe(tmp_path, rows=[_Agg("AAA", 10.0, 10_000)])
+        u.refresh()
+        tickers, built = u._read()
+        assert tickers == ["AAA"]
+        assert built == date.today()
+
+    def test_fresh_cache_makes_no_api_call(self, tmp_path: Path):
+        """A normal scan must not spend a request on the universe."""
+        u = _universe(tmp_path, rows=[_Agg("AAA", 10.0, 10_000)])
+        u.refresh()
+        u._polygon._client.get_grouped_daily_aggs.reset_mock()
+
+        assert u.load() == ["AAA"]
+        u._polygon._client.get_grouped_daily_aggs.assert_not_called()
+
+    def test_stale_cache_is_rebuilt(self, tmp_path: Path):
+        u = _universe(tmp_path, rows=[_Agg("ZZZ", 10.0, 10_000)], refresh_days=1)
+        path = Path(u.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = (date.today() - timedelta(days=30)).isoformat()
+        path.write_text(f"# built: {old}\nOLD\n")
+
+        assert u.load() == ["ZZZ"]
+
+    def test_refresh_failure_falls_back_to_the_cached_list(self, tmp_path: Path):
+        """An API outage must not empty the universe."""
+        from src.discovery.universe_lists import StrengthUniverse
+
+        path = tmp_path / "universe" / "strength_universe.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = (date.today() - timedelta(days=90)).isoformat()
+        path.write_text(f"# built: {old}\nKEEP\nTHIS\n")
+
+        u = StrengthUniverse(path=str(path), max_tickers=5, refresh_days=1,
+                             polygon_client=_fake_polygon([], fail=True))
+        assert u.load() == ["KEEP", "THIS"]
+
+    def test_refresh_returns_empty_when_everything_fails(self, tmp_path: Path):
+        u = _universe(tmp_path, fail=True)
+        assert u.refresh() == []
+        assert u.load() == []
+
+    def test_allow_refresh_false_never_calls_the_api(self, tmp_path: Path):
+        u = _universe(tmp_path, rows=[_Agg("AAA", 10.0, 10_000)])
+        assert u.load(allow_refresh=False) == []
+        u._polygon._client.get_grouped_daily_aggs.assert_not_called()
+
+    def test_hand_edits_survive_until_refresh(self, tmp_path: Path):
+        """The file is meant to be editable; comments and blanks are ignored."""
+        from src.discovery.universe_lists import StrengthUniverse
+
+        path = tmp_path / "u.txt"
+        path.write_text(f"# built: {date.today().isoformat()}\n# a note\n\nmine\nYOURS\n")
+        u = StrengthUniverse(path=str(path), max_tickers=5, refresh_days=30,
+                             polygon_client=_fake_polygon([]))
+        assert u.load() == ["MINE", "YOURS"]
+
+    def test_walks_back_to_find_a_trading_session(self, tmp_path: Path):
+        """Weekends and holidays return nothing; it steps back a day and retries."""
+        u = _universe(tmp_path, max_tickers=5)
+        calls = {"n": 0}
+
+        def _aggs(day, adjusted=True):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return iter([])
+            return iter([_Agg("AAA", 10.0, 10_000)])
+
+        u._polygon._client.get_grouped_daily_aggs.side_effect = _aggs
+        assert u.refresh() == ["AAA"]
+        assert calls["n"] == 3
+
+
+# ── TestWideStrengthScan ──────────────────────────────────────────────────────
+
+class TestWideStrengthScan:
+
+    def _scanner(self, tmp_path: Path, **overrides):
+        from src.config import AppConfig, DataConfig, DiscoveryConfig, AssetsConfig
+        from src.discovery.trend_scanner import TrendScanner
+
+        overrides.setdefault("price_strength_enabled", True)
+        overrides.setdefault("strength_universe_enabled", True)
+        cfg = AppConfig(
+            data=DataConfig(storage_path=str(tmp_path), sync_to_s3=False),
+            assets=AssetsConfig(stocks=["NVDA"], crypto=[], watchlist=[]),
+            discovery=DiscoveryConfig(**overrides),
+        )
+        s = TrendScanner.__new__(TrendScanner)
+        s.config = cfg
+        return s
+
+    def test_wide_mode_scans_the_universe_list(self, tmp_path: Path):
+        """A ticker with no stored history can now be found."""
+        s = self._scanner(tmp_path)
+        bars = {
+            "SPY":  _series(300, 100.0, 105.0),
+            "PANW": _series(300, 100.0, 200.0, volume=2_000_000.0),
+        }
+        with patch("src.discovery.universe_lists.StrengthUniverse.load",
+                   return_value=["PANW"]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = dict(bars)
+            out = s._scan_price_strength()
+
+        assert [t.ticker for t in out] == ["PANW"]
+        assert out[0].sources == ["strength"]
+
+    def test_wide_mode_asks_for_the_benchmark_too(self, tmp_path: Path):
+        """Relative strength is meaningless without the benchmark's bars."""
+        s = self._scanner(tmp_path)
+        with patch("src.discovery.universe_lists.StrengthUniverse.load",
+                   return_value=["PANW"]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = {}
+            s._scan_price_strength()
+            requested = alpaca.return_value.get_daily_bars_multi.call_args[0][0]
+
+        assert "SPY" in requested and "PANW" in requested
+
+    def test_empty_universe_falls_back_to_stored_history(self, tmp_path: Path):
+        """No list is a reason to scan less, not to crash."""
+        s = self._scanner(tmp_path)
+        with patch("src.discovery.universe_lists.StrengthUniverse.load", return_value=[]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            out = s._scan_price_strength()
+            alpaca.assert_not_called()
+
+        assert out == []
+
+    def test_narrow_mode_makes_no_api_call(self, tmp_path: Path):
+        """With the flag off, the scanner still costs nothing."""
+        s = self._scanner(tmp_path, strength_universe_enabled=False)
+        (tmp_path / "raw").mkdir(parents=True, exist_ok=True)
+        with patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca, \
+             patch("src.discovery.universe_lists.StrengthUniverse.load") as load:
+            s._scan_price_strength()
+            alpaca.assert_not_called()
+            load.assert_not_called()
+
+    def test_fetched_bars_are_cached_and_reused(self, tmp_path: Path):
+        """A 30-minute re-scan must not refetch hundreds of tickers."""
+        s = self._scanner(tmp_path)
+        bars = {"SPY": _series(300, 100.0, 105.0),
+                "PANW": _series(300, 100.0, 200.0, volume=2_000_000.0)}
+
+        with patch("src.discovery.universe_lists.StrengthUniverse.load",
+                   return_value=["PANW"]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = dict(bars)
+            first = s._scan_price_strength()
+            assert alpaca.return_value.get_daily_bars_multi.call_count == 1
+
+            second = s._scan_price_strength()
+            assert alpaca.return_value.get_daily_bars_multi.call_count == 1  # served from cache
+
+        assert [t.ticker for t in first] == [t.ticker for t in second] == ["PANW"]
+
+    def test_expired_cache_is_refetched(self, tmp_path: Path):
+        s = self._scanner(tmp_path, strength_universe_cache_hours=0.0)
+        bars = {"SPY": _series(300, 100.0, 105.0),
+                "PANW": _series(300, 100.0, 200.0, volume=2_000_000.0)}
+        with patch("src.discovery.universe_lists.StrengthUniverse.load",
+                   return_value=["PANW"]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = dict(bars)
+            s._scan_price_strength()
+            s._scan_price_strength()
+            assert alpaca.return_value.get_daily_bars_multi.call_count == 2
+
+    def test_quiet_volume_climber_qualifies(self, tmp_path: Path):
+        """The PANW case: rising hard on below-average volume must pass."""
+        from src.config import DiscoveryConfig
+
+        assert DiscoveryConfig().price_strength_min_volume_ratio <= 0.8
+
+        s = self._scanner(tmp_path, price_strength_min_volume_ratio=0.8)
+        climber = _series(300, 100.0, 200.0, volume=1_000_000.0)
+        climber.loc[climber.index[-10:], "volume"] = 850_000.0   # ratio ~0.85
+        with patch("src.discovery.universe_lists.StrengthUniverse.load",
+                   return_value=["PANW"]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = {
+                "SPY": _series(300, 100.0, 105.0), "PANW": climber,
+            }
+            out = s._scan_price_strength()
+
+        assert [t.ticker for t in out] == ["PANW"]
+
+    def test_collapsing_volume_is_still_rejected(self, tmp_path: Path):
+        s = self._scanner(tmp_path, price_strength_min_volume_ratio=0.8)
+        fading = _series(300, 100.0, 200.0, volume=1_000_000.0)
+        fading.loc[fading.index[-10:], "volume"] = 200_000.0      # ratio ~0.2
+        with patch("src.discovery.universe_lists.StrengthUniverse.load",
+                   return_value=["PANW"]), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = {
+                "SPY": _series(300, 100.0, 105.0), "PANW": fading,
+            }
+            out = s._scan_price_strength()
+
+        assert out == []
+
+
+# ── TestRecentIpoScanner ──────────────────────────────────────────────────────
+
+def _ipo_row(symbol, days_ago, name="Acme Inc", status="priced"):
+    return {
+        "symbol": symbol,
+        "name":   name,
+        "status": status,
+        "date":   (date.today() - timedelta(days=days_ago)).isoformat(),
+        "exchange": "NASDAQ Global Select",
+    }
+
+
+def _ipo_bars(n: int, start: float, end: float, volume: float = 1_000_000.0) -> pd.DataFrame:
+    df = _series(n, start, end, volume=volume)
+    df["open"] = df["close"]
+    return df
+
+
+class TestEligibleListings:
+
+    def _call(self, rows, **kw):
+        from src.discovery.trend_scanner import TrendScanner
+        kw.setdefault("min_age", 30)
+        kw.setdefault("max_age", 180)
+        kw.setdefault("existing", set())
+        return TrendScanner._eligible_listings(rows, date.today(), **kw)
+
+    def test_keeps_a_priced_common_listing_in_window(self):
+        assert self._call([_ipo_row("ANT", 60, "Anthropic, PBC")]) == [
+            ("ANT", date.today() - timedelta(days=60))
+        ]
+
+    @pytest.mark.parametrize("status", ["filed", "expected", "withdrawn", ""])
+    def test_drops_listings_that_never_priced(self, status):
+        assert self._call([_ipo_row("XYZ", 60, status=status)]) == []
+
+    def test_drops_blank_cheque_vehicles(self):
+        """SPACs dominate the calendar and are not climbers."""
+        rows = [_ipo_row("AAA", 60, "Research Alliance Corp V Acquisition"),
+                _ipo_row("BBB", 60, "Football Manager SPAC Inc.")]
+        assert self._call(rows) == []
+
+    def test_drops_units_and_warrants(self):
+        assert self._call([_ipo_row("SCQCU", 60), _ipo_row("BIAFW", 60)]) == []
+
+    def test_drops_listings_too_young_to_judge(self):
+        assert self._call([_ipo_row("NEW", 5)]) == []
+
+    def test_drops_listings_old_enough_for_the_strength_source(self):
+        assert self._call([_ipo_row("OLD", 400)]) == []
+
+    def test_drops_tickers_already_in_the_universe(self):
+        assert self._call([_ipo_row("NVDA", 60)], existing={"NVDA"}) == []
+
+    def test_drops_rows_with_no_symbol_or_bad_date(self):
+        bad_date = _ipo_row("AAA", 60)
+        bad_date["date"] = "not-a-date"
+        assert self._call([_ipo_row(None, 60), bad_date]) == []
+
+    def test_newest_listing_first(self):
+        # Plain symbols: a 5-letter symbol ending W/R/U is a warrant/right/unit.
+        out = self._call([_ipo_row("OLDCO", 150), _ipo_row("NEWCO", 40)])
+        assert [sym for sym, _ in out] == ["NEWCO", "OLDCO"]
+
+    def test_empty_calendar_is_not_an_error(self):
+        assert self._call([]) == [] and self._call(None) == []
+
+
+class TestIpoMetrics:
+
+    def _m(self, df, bench, days_ago=60, min_hold=1.0):
+        from src.discovery.trend_scanner import TrendScanner
+        return TrendScanner._ipo_metrics(df, bench, date.today() - timedelta(days=days_ago),
+                                         min_hold)
+
+    def test_measures_return_since_the_first_traded_price(self):
+        m = self._m(_ipo_bars(40, 100.0, 150.0), _ipo_bars(40, 100.0, 100.0))
+        assert m is not None
+        assert round(m["since_listing"], 2) == 0.50
+        assert m["first_open"] == 100.0
+
+    def test_excess_is_measured_against_the_benchmark(self):
+        m = self._m(_ipo_bars(40, 100.0, 150.0), _ipo_bars(40, 100.0, 110.0))
+        assert round(m["rel_benchmark"], 2) == 0.40     # +50% vs +10%
+
+    def test_listing_below_its_opening_price_is_rejected(self):
+        assert self._m(_ipo_bars(40, 100.0, 80.0), _ipo_bars(40, 100.0, 100.0)) is None
+
+    def test_min_hold_pct_allows_a_configured_drawdown(self):
+        m = self._m(_ipo_bars(40, 100.0, 90.0), _ipo_bars(40, 100.0, 100.0), min_hold=0.85)
+        assert m is not None and m["since_listing"] < 0
+
+    def test_too_little_history_scores_none(self):
+        assert self._m(_ipo_bars(5, 100.0, 150.0), _ipo_bars(5, 100.0, 100.0)) is None
+
+    def test_missing_columns_score_none(self):
+        df = _ipo_bars(40, 100.0, 150.0).drop(columns=["volume"])
+        assert self._m(df, _ipo_bars(40, 100.0, 100.0)) is None
+
+    def test_empty_frames_score_none(self):
+        assert self._m(pd.DataFrame(), _ipo_bars(40, 100.0, 100.0)) is None
+        assert self._m(_ipo_bars(40, 100.0, 150.0), pd.DataFrame()) is None
+        assert self._m(None, None) is None
+
+    def test_debut_volume_does_not_mask_later_quiet(self):
+        """Opening-day volume is an outlier; averaging it in would hide a fade."""
+        df = _ipo_bars(40, 100.0, 150.0, volume=1_000_000.0)
+        df.loc[df.index[:3], "volume"] = 50_000_000.0     # debut spike
+        m = self._m(df, _ipo_bars(40, 100.0, 100.0))
+        assert m is not None
+        assert 0.9 <= m["volume_ratio"] <= 1.1            # debut excluded
+
+
+class TestRecentIpoScan:
+
+    def _scanner(self, **overrides):
+        from src.config import AppConfig, AssetsConfig, DataConfig, DiscoveryConfig
+        from src.discovery.trend_scanner import TrendScanner
+
+        overrides.setdefault("ipo_scanner_enabled", True)
+        cfg = AppConfig(
+            data=DataConfig(storage_path="./data", sync_to_s3=False),
+            assets=AssetsConfig(stocks=["NVDA"], crypto=[], watchlist=[]),
+            discovery=DiscoveryConfig(**overrides),
+        )
+        s = TrendScanner.__new__(TrendScanner)
+        s.config = cfg
+        return s
+
+    def _run(self, scanner, rows, bars):
+        client = MagicMock()
+        client.ipo_calendar.return_value = {"ipoCalendar": rows}
+        with patch("finnhub.Client", return_value=client), \
+             patch("src.secrets.Secrets.finnhub_api_key", return_value="k"), \
+             patch("src.ingestion.alpaca_client.AlpacaClient") as alpaca:
+            alpaca.return_value.get_daily_bars_multi.return_value = bars
+            return scanner._scan_recent_ipos(), client, alpaca
+
+    def test_surfaces_a_listing_holding_above_its_open(self):
+        out, _, _ = self._run(
+            self._scanner(),
+            [_ipo_row("ANT", 60, "Anthropic, PBC")],
+            {"SPY": _ipo_bars(40, 100.0, 105.0), "ANT": _ipo_bars(40, 100.0, 150.0)},
+        )
+        assert [t.ticker for t in out] == ["ANT"]
+        assert out[0].sources == ["ipo"]
+        # Ranked by outperformance since listing, in percentage points.
+        assert out[0].mention_spike > 0
+
+    def test_one_calendar_call_per_scan(self):
+        """Rate limits: the calendar is one request for the whole window."""
+        _, client, _ = self._run(
+            self._scanner(),
+            [_ipo_row("ANT", 60)],
+            {"SPY": _ipo_bars(40, 100.0, 105.0), "ANT": _ipo_bars(40, 100.0, 150.0)},
+        )
+        assert client.ipo_calendar.call_count == 1
+
+    def test_bars_are_fetched_in_one_bulk_call(self):
+        _, _, alpaca = self._run(
+            self._scanner(),
+            [_ipo_row("AAA", 60), _ipo_row("BBB", 70)],
+            {"SPY": _ipo_bars(40, 100.0, 105.0)},
+        )
+        assert alpaca.return_value.get_daily_bars_multi.call_count == 1
+
+    def test_underperforming_the_benchmark_is_dropped(self):
+        out, _, _ = self._run(
+            self._scanner(ipo_min_rel_benchmark=0.0),
+            [_ipo_row("MEH", 60)],
+            {"SPY": _ipo_bars(40, 100.0, 150.0), "MEH": _ipo_bars(40, 100.0, 110.0)},
+        )
+        assert out == []
+
+    def test_weak_volume_is_dropped(self):
+        weak = _ipo_bars(40, 100.0, 150.0, volume=1_000_000.0)
+        weak.loc[weak.index[-5:], "volume"] = 100_000.0
+        out, _, _ = self._run(
+            self._scanner(ipo_min_volume_ratio=1.0),
+            [_ipo_row("FADE", 60)],
+            {"SPY": _ipo_bars(40, 100.0, 105.0), "FADE": weak},
+        )
+        assert out == []
+
+    def test_candidate_cap_limits_bars_fetched(self):
+        rows = [_ipo_row(f"T{chr(65 + i)}{chr(65 + i)}", 40 + i) for i in range(10)]
+        _, _, alpaca = self._run(
+            self._scanner(ipo_max_candidates=3),
+            rows,
+            {"SPY": _ipo_bars(40, 100.0, 105.0)},
+        )
+        requested = alpaca.return_value.get_daily_bars_multi.call_args[0][0]
+        assert len(requested) == 4          # 3 candidates + benchmark
+
+    def test_missing_benchmark_bars_skip_the_scan(self):
+        out, _, _ = self._run(
+            self._scanner(),
+            [_ipo_row("ANT", 60)],
+            {"ANT": _ipo_bars(40, 100.0, 150.0)},
+        )
+        assert out == []
+
+    def test_api_failure_returns_empty(self):
+        s = self._scanner()
+        with patch("finnhub.Client", side_effect=RuntimeError("down")), \
+             patch("src.secrets.Secrets.finnhub_api_key", return_value="k"):
+            assert s._scan_recent_ipos() == []
+
+    def test_scanner_is_off_by_default(self):
+        from src.config import DiscoveryConfig
+        assert DiscoveryConfig().ipo_scanner_enabled is False
+
+    def test_ipo_is_shadowed_by_default(self):
+        """A new source records before it trades."""
+        from src.config import DiscoveryConfig
+        d = DiscoveryConfig()
+        assert "ipo" in d.shadow_sources
+        assert d.source_weights["ipo"] < d.source_weights["earnings"]
+        assert d.source_weights["ipo"] > d.source_weights["news"]

@@ -178,9 +178,43 @@ class DiscoveryConfig(BaseModel):
     price_strength_enabled:          bool  = False
     price_strength_benchmark:        str   = "SPY"
     price_strength_pct_of_52w_high:  float = 0.95   # close >= 95% of the 52w high
-    price_strength_min_volume_ratio: float = 1.2    # recent volume vs 50-bar average
+    # 0.8, not 1.2: a steady climber grinds higher on QUIET volume. Replaying
+    # Jul-Oct 2026, PANW sat near its 52-week high on 29 days with a median
+    # volume ratio of 0.81 and beat SPY by 80-154pp, yet a 1.2 threshold flagged
+    # it on 1 day out of 88 and ANET on none. 1.2 is a breakout filter and it
+    # excludes exactly the names this source exists to find. At 0.8 PANW is
+    # flagged on 15 days (first 2026-07-01) and ANET on 9, while names on
+    # collapsing volume are still excluded.
+    price_strength_min_volume_ratio: float = 0.8    # recent volume vs 50-bar average
     price_strength_min_rel_3m:       float = 0.05   # +5pp vs benchmark over ~3 months
     price_strength_min_rel_6m:       float = 0.10   # +10pp vs benchmark over ~6 months
+
+    # ── Wide scan universe for the price-strength source ─────────
+    # Off: strength sees only tickers whose OHLCV is already stored, so it can
+    # only re-surface names found earlier. On: it sweeps the most liquid US
+    # common shares, which is what lets it find a steady climber the bot has
+    # never tracked. The list is rebuilt from ONE Polygon grouped-daily call
+    # (one request covers every US ticker) and cached; the fetched bars are
+    # cached too, so a 30-minute re-scan costs no API calls.
+    strength_universe_enabled:      bool  = False
+    strength_universe_file:         str   = ""      # "" = <storage>/universe/strength_universe.txt
+    strength_universe_max:          int   = 600     # top N by dollar volume
+    strength_universe_refresh_days: int   = 30      # rebuild the list this often
+    strength_universe_days:         int   = 400     # calendar days of bars to fetch
+    strength_universe_cache_hours:  float = 20.0    # reuse fetched bars this long
+
+    # ── Recent-IPO scanner (Finnhub calendar + Alpaca bars) ──────
+    # A new listing has no 52-week high and no 6-month history, so the strength
+    # source cannot see it at all. This applies the same idea over the life of
+    # the listing: still above its first traded price, on strong volume, and
+    # beating the benchmark since it listed.
+    ipo_scanner_enabled:      bool  = False
+    ipo_min_age_days:         int   = 30    # needs a few weeks of trading to judge
+    ipo_max_age_days:         int   = 180   # after ~6 months, strength can see it
+    ipo_min_volume_ratio:     float = 1.0   # recent volume vs its own settled average
+    ipo_min_rel_benchmark:    float = 0.0   # must at least match the benchmark
+    ipo_min_hold_pct_of_open: float = 1.0   # must hold its first-day open
+    ipo_max_candidates:       int   = 40    # cap bars fetched per scan
 
     # ── Shadow run ───────────────────────────────────────────────
     # shadow_log_enabled records every screened candidate — ticker, source,
@@ -192,8 +226,10 @@ class DiscoveryConfig(BaseModel):
     # watchlist or the trading universe. A candidate another source also found
     # is unaffected. Use it to observe a new source for a few weeks before
     # trusting it, e.g. ["earnings", "strength"].
+    # A new source defaults to shadow-only: enabling its flag starts it
+    # recording, not trading, until it is taken off this list deliberately.
     shadow_log_enabled: bool      = False
-    shadow_sources:     List[str] = []
+    shadow_sources:     List[str] = ["earnings", "strength", "ipo"]
 
     # ── Candidate ranking ────────────────────────────────────────
     # Multiplier applied to each source's raw signal when ranking candidates.
@@ -202,6 +238,7 @@ class DiscoveryConfig(BaseModel):
     source_weights: dict[str, float] = {
         "earnings": 1.5,
         "strength": 1.4,
+        "ipo":      1.2,
         "news":     1.0,
         "movers":   0.8,
         "reddit":   0.5,

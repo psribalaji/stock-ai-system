@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -29,6 +29,7 @@ from typing import Optional
 from loguru import logger
 
 from src.config import get_config
+from src.discovery.ticker_filters import is_non_common_share
 
 
 # ── Price-strength windows, in trading bars ────────────────────────────────
@@ -76,17 +77,15 @@ _REDDIT_BLOCKLIST: set[str] = {
     "IPO", "EPS", "ROI", "ROE", "DCF", "TTM", "YTD", "QTD", "MOM",
 }
 
-def _is_non_common_share(symbol: str) -> bool:
-    """
-    True for symbols that aren't plain common stock: anything with a '.', '/'
-    or digit, and 5-letter Nasdaq symbols whose 5th letter marks a warrant (W),
-    right (R) or unit (U) — e.g. FVNNU, BIAFW, IRHOR. These dominate the daily
-    top-gainers list but fail screening and waste rate-limited API calls.
-    """
-    if not symbol or not symbol.isalpha():
-        return True
-    return len(symbol) == 5 and symbol[-1] in "WRU"
+# Shared with the universe builder; kept under the old private name so existing
+# callers and tests in this module are unaffected.
+_is_non_common_share = is_non_common_share
 
+
+# Recent-IPO scanner
+_IPO_MIN_BARS        = 15   # need a couple of weeks of trading to say anything
+_IPO_SKIP_BARS       = 5    # ignore debut-day volume when averaging
+_IPO_RECENT_VOL_BARS = 5    # "recent volume" window
 
 _TICKER_PATTERN     = re.compile(r'\$([A-Z]{1,5})\b')
 _REDDIT_TICKER_PAT  = re.compile(r'\b([A-Z]{2,5})\b')
@@ -153,11 +152,17 @@ class TrendScanner:
         else:
             logger.debug("[TrendScanner] Price strength scanner disabled")
 
+        ipo_results: list[TrendingTicker] = []
+        if getattr(disc, "ipo_scanner_enabled", False):
+            ipo_results = self._scan_recent_ipos()
+        else:
+            logger.debug("[TrendScanner] Recent-IPO scanner disabled")
+
         # Merge: deduplicate by ticker, aggregate across sources
         merged: dict[str, TrendingTicker] = {}
 
         all_results = (
-            earnings_results + strength_results
+            earnings_results + strength_results + ipo_results
             + news_results + movers_results + reddit_results
         )
         for tt in all_results:
@@ -370,19 +375,19 @@ class TrendScanner:
         Surface tickers near a 52-week high, on above-average volume, that are
         also outperforming the benchmark over roughly 3 and 6 months.
 
-        Computed entirely from OHLCV already in the Parquet store — no API calls
-        and no rate-limit cost. The trade-off is reach: it can only see tickers
-        whose history is already stored, so in practice it re-surfaces names
-        found earlier (including ones since expired or ignored) rather than
-        finding brand-new symbols. The news and movers scanners remain the way
-        new symbols enter.
+        Two modes, chosen by discovery.strength_universe_enabled:
+
+        - Off (default): reads only OHLCV already in the Parquet store. No API
+          calls, but it can only see tickers whose history is stored, so it
+          re-surfaces names found earlier rather than finding new ones.
+        - On: sweeps the wide universe from StrengthUniverse — the most liquid
+          US common shares — fetching bars in bulk. This is what lets it find a
+          steady climber the bot has never tracked.
 
         Returns:
             List of TrendingTicker tagged ["strength"], or [] on failure.
         """
         try:
-            from src.ingestion.storage import ParquetStore
-
             disc          = getattr(self.config, "discovery", None)
             benchmark     = str(getattr(disc, "price_strength_benchmark", "SPY") or "SPY").upper()
             pct_of_high   = float(getattr(disc, "price_strength_pct_of_52w_high", 0.95))
@@ -390,17 +395,16 @@ class TrendScanner:
             min_rel_3m    = float(getattr(disc, "price_strength_min_rel_3m", 0.05))
             min_rel_6m    = float(getattr(disc, "price_strength_min_rel_6m", 0.10))
 
-            store   = ParquetStore(self.config.data.storage_path)
-            raw_dir = Path(self.config.data.storage_path) / "raw"
-            if not raw_dir.exists():
-                logger.debug("[TrendScanner] Price strength: no raw OHLCV directory")
+            wide = bool(getattr(disc, "strength_universe_enabled", False))
+            bars = self._strength_candidates(benchmark, wide)
+            if not bars:
                 return []
 
-            bench_df = store.load_ohlcv(benchmark)
-            if bench_df.empty or len(bench_df) < _STRENGTH_MIN_BARS:
+            bench_df = bars.pop(benchmark, None)
+            if bench_df is None or bench_df.empty or len(bench_df) < _STRENGTH_MIN_BARS:
                 logger.warning(
                     f"[TrendScanner] Price strength: benchmark {benchmark} has too little "
-                    f"history ({len(bench_df)} bars) — skipping scan"
+                    f"history ({0 if bench_df is None else len(bench_df)} bars) — skipping scan"
                 )
                 return []
             bench_close = bench_df["close"].astype(float).reset_index(drop=True)
@@ -409,15 +413,10 @@ class TrendScanner:
             now      = datetime.now(timezone.utc)
             results: list[TrendingTicker] = []
 
-            for path in sorted(raw_dir.glob("*.parquet")):
-                ticker = path.stem.upper()
+            for ticker in sorted(bars):
                 if ticker in existing or ticker == benchmark or _is_non_common_share(ticker):
                     continue
-                try:
-                    df = store.load_ohlcv(ticker)
-                except Exception as e:
-                    logger.debug(f"[TrendScanner] Price strength: could not load {ticker}: {e}")
-                    continue
+                df = bars[ticker]
                 metrics = self._strength_metrics(df, bench_close, pct_of_high)
                 if metrics is None:
                     continue
@@ -440,12 +439,327 @@ class TrendScanner:
                     market_cap    = 0.0,
                 ))
 
-            logger.info(f"[TrendScanner] Price strength scan: {len(results)} tickers qualified")
+            logger.info(
+                f"[TrendScanner] Price strength scan ({'wide universe' if wide else 'stored history'}): "
+                f"{len(results)} of {len(bars)} tickers qualified"
+            )
             return results
 
         except Exception as e:
             logger.warning(f"[TrendScanner] _scan_price_strength failed: {e}")
             return []
+
+    def _strength_candidates(self, benchmark: str, wide: bool) -> dict:
+        """
+        Return {ticker: bars} for the strength scan, including the benchmark.
+
+        Args:
+            benchmark: Benchmark symbol, always included so returns can be
+                       measured relative to it.
+            wide:      True to sweep the wide universe (bulk API fetch), False
+                       to read only stored OHLCV (no API calls).
+
+        Returns:
+            Dict of ticker → OHLCV DataFrame. Empty when there is nothing to
+            scan, which the caller treats as "skip", never as an error.
+        """
+        if not wide:
+            return self._strength_bars_from_store(benchmark)
+
+        cached = self._strength_bars_from_cache()
+        if cached:
+            return cached
+
+        from src.discovery.universe_lists import StrengthUniverse
+
+        tickers = StrengthUniverse().load()
+        if not tickers:
+            logger.warning("[TrendScanner] Price strength: no universe list available — "
+                           "falling back to stored history")
+            return self._strength_bars_from_store(benchmark)
+
+        disc = getattr(self.config, "discovery", None)
+        days = int(getattr(disc, "strength_universe_days", 400))
+
+        from src.ingestion.alpaca_client import AlpacaClient
+
+        symbols = list(dict.fromkeys([benchmark] + tickers))
+        bars = AlpacaClient().get_daily_bars_multi(symbols, days=days)
+        if bars:
+            self._strength_bars_to_cache(bars)
+        return bars
+
+    def _strength_bars_from_store(self, benchmark: str) -> dict:
+        """Load every stored OHLCV file — the original, API-free behaviour."""
+        from src.ingestion.storage import ParquetStore
+
+        store   = ParquetStore(self.config.data.storage_path)
+        raw_dir = Path(self.config.data.storage_path) / "raw"
+        if not raw_dir.exists():
+            logger.debug("[TrendScanner] Price strength: no raw OHLCV directory")
+            return {}
+
+        bars: dict = {}
+        for path in sorted(raw_dir.glob("*.parquet")):
+            ticker = path.stem.upper()
+            try:
+                df = store.load_ohlcv(ticker)
+            except Exception as e:
+                logger.debug(f"[TrendScanner] Price strength: could not load {ticker}: {e}")
+                continue
+            if df is not None and not df.empty:
+                bars[ticker] = df
+
+        if benchmark not in bars:
+            logger.warning(f"[TrendScanner] Price strength: benchmark {benchmark} "
+                           f"not in stored history")
+        return bars
+
+    def _strength_cache_path(self) -> Path:
+        return Path(self.config.data.storage_path) / "universe" / "strength_bars_cache.parquet"
+
+    def _strength_bars_from_cache(self) -> dict:
+        """
+        Return cached wide-universe bars while they are fresh.
+
+        The wide fetch is the only expensive part of this scanner, and discovery
+        runs every 30 minutes. Caching it means the cost is paid once a day, not
+        a dozen times.
+        """
+        disc  = getattr(self.config, "discovery", None)
+        hours = float(getattr(disc, "strength_universe_cache_hours", 20))
+        path  = self._strength_cache_path()
+        if hours <= 0 or not path.exists():
+            return {}
+        try:
+            age_h = (datetime.now(timezone.utc).timestamp() - path.stat().st_mtime) / 3600.0
+            if age_h > hours:
+                logger.debug(f"[TrendScanner] Price strength: bar cache is {age_h:.1f}h "
+                             f"old — refetching")
+                return {}
+            import pandas as pd
+            df = pd.read_parquet(path, engine="pyarrow")
+            bars = {t: g.reset_index(drop=True) for t, g in df.groupby("ticker")}
+            logger.info(f"[TrendScanner] Price strength: reusing cached bars for "
+                        f"{len(bars)} tickers ({age_h:.1f}h old, 0 API calls)")
+            return bars
+        except Exception as exc:
+            logger.debug(f"[TrendScanner] Price strength: bar cache unreadable: {exc}")
+            return {}
+
+    def _strength_bars_to_cache(self, bars: dict) -> None:
+        """Persist the wide fetch so the next scan within the TTL is free."""
+        try:
+            import pandas as pd
+            path = self._strength_cache_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            frames = []
+            for ticker, df in bars.items():
+                if df is None or df.empty:
+                    continue
+                one = df.copy()
+                one["ticker"] = ticker
+                frames.append(one)
+            if not frames:
+                return
+            pd.concat(frames, ignore_index=True).to_parquet(
+                path, engine="pyarrow", compression="snappy", index=False
+            )
+            logger.debug(f"[TrendScanner] Price strength: cached bars for {len(frames)} tickers")
+        except Exception as exc:
+            logger.debug(f"[TrendScanner] Price strength: could not cache bars: {exc}")
+
+    def _scan_recent_ipos(self) -> list[TrendingTicker]:
+        """
+        Surface recent listings that are holding up: still above their first
+        traded price, on strong volume, and beating the benchmark since listing.
+
+        A new listing cannot be scored by the strength source at all — it has no
+        52-week high and no 6-month history — so without this a name like a
+        recent large IPO is invisible to discovery until a year has passed. The
+        test here is the same idea measured over the life of the listing.
+
+        Costs one Finnhub ipo_calendar call per scan, plus one bulk Alpaca bar
+        fetch for the handful of symbols that pass the calendar filters.
+
+        Returns:
+            List of TrendingTicker tagged ["ipo"], or [] on failure.
+        """
+        try:
+            disc        = getattr(self.config, "discovery", None)
+            min_age     = int(getattr(disc, "ipo_min_age_days", 30))
+            max_age     = int(getattr(disc, "ipo_max_age_days", 180))
+            min_vol_r   = float(getattr(disc, "ipo_min_volume_ratio", 1.0))
+            min_rel     = float(getattr(disc, "ipo_min_rel_benchmark", 0.0))
+            min_price   = float(getattr(disc, "ipo_min_hold_pct_of_open", 1.0))
+            max_names   = int(getattr(disc, "ipo_max_candidates", 40))
+            benchmark   = str(getattr(disc, "price_strength_benchmark", "SPY") or "SPY").upper()
+
+            import finnhub
+            from src.secrets import Secrets
+
+            today = date.today()
+            client = finnhub.Client(api_key=Secrets.finnhub_api_key())
+            rows = client.ipo_calendar(
+                _from=(today - timedelta(days=max_age + 5)).isoformat(),
+                to=today.isoformat(),
+            ).get("ipoCalendar", []) or []
+
+            existing  = set(self.config.assets.all_tradeable + self.config.assets.watchlist)
+            listings  = self._eligible_listings(rows, today, min_age, max_age, existing)
+            if not listings:
+                logger.info("[TrendScanner] Recent-IPO scan: no eligible listings in window")
+                return []
+
+            listings = listings[:max_names]
+
+            from src.ingestion.alpaca_client import AlpacaClient
+            bars = AlpacaClient().get_daily_bars_multi(
+                [benchmark] + [sym for sym, _ in listings],
+                days=max_age + 30,
+            )
+            bench_df = bars.get(benchmark)
+            if bench_df is None or bench_df.empty:
+                logger.warning(f"[TrendScanner] Recent-IPO scan: no {benchmark} bars — skipping")
+                return []
+
+            now     = datetime.now(timezone.utc)
+            results: list[TrendingTicker] = []
+
+            for symbol, listed_on in listings:
+                df = bars.get(symbol)
+                metrics = self._ipo_metrics(df, bench_df, listed_on, min_price)
+                if metrics is None:
+                    continue
+                if metrics["volume_ratio"] < min_vol_r:
+                    continue
+                if metrics["rel_benchmark"] < min_rel:
+                    continue
+
+                results.append(TrendingTicker(
+                    ticker        = symbol,
+                    company_name  = "Unknown",   # StockScreener enriches and caches this
+                    sector        = "Unknown",
+                    mention_count = 1,
+                    # Rank by outperformance since listing, in percentage points.
+                    mention_spike = round(metrics["rel_benchmark"] * 100, 2),
+                    avg_sentiment = 1.0,
+                    sources       = ["ipo"],
+                    first_seen    = now,
+                    price         = metrics["close"],
+                    market_cap    = 0.0,
+                ))
+
+            logger.info(f"[TrendScanner] Recent-IPO scan: {len(results)} of "
+                        f"{len(listings)} listings qualified")
+            return results
+
+        except Exception as e:
+            logger.warning(f"[TrendScanner] _scan_recent_ipos failed: {e}")
+            return []
+
+    @staticmethod
+    def _eligible_listings(rows, today, min_age: int, max_age: int, existing: set) -> list:
+        """
+        Filter an IPO calendar down to real, seasoned-enough common listings.
+
+        Keeps only rows that actually priced, excludes blank-cheque vehicles and
+        unit/warrant symbols, and requires the listing to be between min_age and
+        max_age days old — young enough to still be a new name, old enough to
+        have tradeable history.
+
+        Args:
+            rows:     Finnhub ipoCalendar rows.
+            today:    Reference date.
+            min_age:  Minimum days since listing.
+            max_age:  Maximum days since listing.
+            existing: Symbols already in the configured universe.
+
+        Returns:
+            [(symbol, listed_on)], newest first.
+        """
+        out = []
+        for row in rows or []:
+            symbol = str(row.get("symbol") or "").upper().strip()
+            status = str(row.get("status") or "").lower()
+            name   = str(row.get("name") or "")
+            if not symbol or symbol in existing:
+                continue
+            if status != "priced":
+                continue
+            if is_non_common_share(symbol):
+                continue
+            # Blank-cheque vehicles dominate the calendar and are not climbers.
+            lowered = name.lower()
+            if "acquisition" in lowered or "spac" in lowered or "blank check" in lowered:
+                continue
+            try:
+                listed_on = date.fromisoformat(str(row.get("date")))
+            except (TypeError, ValueError):
+                continue
+            age = (today - listed_on).days
+            if age < min_age or age > max_age:
+                continue
+            out.append((symbol, listed_on))
+
+        out.sort(key=lambda pair: pair[1], reverse=True)
+        return out
+
+    @staticmethod
+    def _ipo_metrics(df, bench_df, listed_on, min_hold_pct: float) -> Optional[dict]:
+        """
+        Measure a listing against its own first traded price and the benchmark.
+
+        Args:
+            df:            The listing's daily bars.
+            bench_df:      Benchmark daily bars.
+            listed_on:     Listing date.
+            min_hold_pct:  Fraction of the first-day open the close must hold
+                           (1.0 = must still be above the first traded price).
+
+        Returns:
+            Dict with close, first_open, volume_ratio, since_listing and
+            rel_benchmark, or None when there is too little history or the
+            listing has given up its opening price.
+        """
+        if df is None or df.empty or bench_df is None or bench_df.empty:
+            return None
+        if not {"close", "open", "volume"}.issubset(df.columns):
+            return None
+        if len(df) < _IPO_MIN_BARS:
+            return None
+
+        close_s = df["close"].astype(float).reset_index(drop=True)
+        vol_s   = df["volume"].astype(float).reset_index(drop=True)
+
+        first_open = float(df["open"].astype(float).iloc[0])
+        close      = float(close_s.iloc[-1])
+        if first_open <= 0 or close < first_open * min_hold_pct:
+            return None
+
+        # Recent volume against the listing's own average, excluding the first
+        # days: IPO debut volume is an outlier that would mask everything after.
+        settled = vol_s.iloc[_IPO_SKIP_BARS:] if len(vol_s) > _IPO_SKIP_BARS * 2 else vol_s
+        avg_vol = float(settled.mean())
+        recent  = float(vol_s.iloc[-_IPO_RECENT_VOL_BARS:].mean())
+        volume_ratio = (recent / avg_vol) if avg_vol > 0 else 0.0
+
+        since_listing = close / first_open - 1.0
+
+        bench_close = bench_df["close"].astype(float).reset_index(drop=True)
+        n = min(len(close_s), len(bench_close))
+        if n < _IPO_MIN_BARS:
+            return None
+        bench_window = bench_close.iloc[-n:]
+        bench_return = float(bench_window.iloc[-1]) / float(bench_window.iloc[0]) - 1.0
+
+        return {
+            "close":         close,
+            "first_open":    first_open,
+            "volume_ratio":  round(volume_ratio, 3),
+            "since_listing": round(since_listing, 4),
+            "rel_benchmark": round(since_listing - bench_return, 4),
+        }
 
     @staticmethod
     def _strength_metrics(df, bench_close, pct_of_high: float) -> Optional[dict]:

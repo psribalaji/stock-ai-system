@@ -255,9 +255,44 @@ discovery:
   price_strength_enabled:          true   # ON, shadow-only (see shadow_sources)
   price_strength_benchmark:        SPY
   price_strength_pct_of_52w_high:  0.95
-  price_strength_min_volume_ratio: 1.2
+  # 0.8, not 1.2: a steady climber grinds higher on QUIET volume. Replaying
+  # Jul-Oct 2026 (scripts/check_strength_history.py), PANW sat near its 52-week
+  # high on 29 days with a median volume ratio of 0.81 and beat SPY by 80-154pp,
+  # yet 1.2 flagged it on 1 day of 88 and ANET on none. 1.2 is a breakout filter
+  # and excludes the very names this source exists to find.
+  price_strength_min_volume_ratio: 0.8
   price_strength_min_rel_3m:       0.05
   price_strength_min_rel_6m:       0.10
+
+  # ── Wide scan universe for price strength — OFF by default ──────
+  # Off, strength sees only tickers whose OHLCV is already stored, so it can
+  # only re-surface names found earlier — it would never find a steady climber
+  # the bot has never tracked. On, it sweeps the most liquid US common shares.
+  # Cost: the ticker list is rebuilt from ONE Polygon grouped-daily call (one
+  # request covers every US ticker) every strength_universe_refresh_days, and
+  # the fetched bars are cached for strength_universe_cache_hours, so the
+  # 30-minute re-scan costs nothing. Bars come from Alpaca's multi-symbol
+  # endpoint, ~6 requests for 600 tickers.
+  strength_universe_enabled:      false
+  strength_universe_file:         ""      # "" = data/universe/strength_universe.txt
+  strength_universe_max:          600
+  strength_universe_refresh_days: 30
+  strength_universe_days:         400
+  strength_universe_cache_hours:  20.0
+
+  # ── Recent-IPO scanner — OFF by default ─────────────────────────
+  # A new listing has no 52-week high and no 6-month history, so the strength
+  # source cannot see it at all. This applies the same idea over the life of the
+  # listing: still above its first traded price, on strong volume, beating the
+  # benchmark since it listed. One Finnhub calendar call per scan plus one bulk
+  # Alpaca bar fetch for the few symbols that pass the calendar filters.
+  ipo_scanner_enabled:      false
+  ipo_min_age_days:         30
+  ipo_max_age_days:         180
+  ipo_min_volume_ratio:     1.0
+  ipo_min_rel_benchmark:    0.0
+  ipo_min_hold_pct_of_open: 1.0
+  ipo_max_candidates:       40
 
   # ── Shadow run — ON ─────────────────────────────────────────────
   # shadow_log_enabled records every screened candidate (ticker, source, score,
@@ -277,7 +312,7 @@ discovery:
   # To let a source trade for real, remove it from shadow_sources — that is the
   # decision this run exists to inform, so do not make it early.
   shadow_log_enabled: true
-  shadow_sources:     ["earnings", "strength"]
+  shadow_sources:     ["earnings", "strength", "ipo"]
 
   # ── Candidate ranking weights ───────────────────────────────────
   # Multiplier on each source's raw signal when ranking. Reddit is deliberately
@@ -285,6 +320,7 @@ discovery:
   source_weights:
     earnings: 1.5
     strength: 1.4
+    ipo:      1.2
     news:     1.0
     movers:   0.8
     reddit:   0.5
