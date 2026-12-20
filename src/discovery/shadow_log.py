@@ -150,6 +150,11 @@ class ShadowLog:
         Returns:
             DataFrame with the shadow-log schema (empty when nothing recorded).
         """
+        # The picks are recorded by the bot and read by the dashboard, which
+        # runs elsewhere — pull the months from S3 before globbing, or the
+        # scorecard reads empty on a machine that recorded nothing itself.
+        self._s3_sync()
+
         if not self.dir.exists():
             return _empty_df()
 
@@ -213,3 +218,14 @@ class ShadowLog:
             ParquetStore(str(self.base))._s3_upload(path)
         except Exception as exc:
             logger.debug(f"[ShadowLog] S3 upload skipped: {exc}")
+
+    def _s3_sync(self) -> None:
+        """Pull recorded months from S3 before reading. Never raises."""
+        if not self._sync:
+            return
+        try:
+            from src.ingestion.storage import ParquetStore
+            rel = self.dir.relative_to(self.base).as_posix()
+            ParquetStore(str(self.base))._s3_sync_dir(rel)
+        except Exception as exc:
+            logger.debug(f"[ShadowLog] S3 sync skipped: {exc}")

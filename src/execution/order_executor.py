@@ -528,9 +528,10 @@ class OrderExecutor:
         return Path(self.config.data.storage_path) / "audit" / "trailing_stops.json"
 
     def _load_trailing_stops(self) -> dict[str, dict]:
-        """Load persisted trailing stop state from disk."""
+        """Load persisted trailing stop state, pulling the S3 copy when reading."""
         import json
         path = self._trailing_stops_path()
+        self._sync_state_file(path)
         if not path.exists():
             return {}
         try:
@@ -544,15 +545,17 @@ class OrderExecutor:
         path = self._trailing_stops_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self._trailing_stops))
+        self._upload_state_file(path)
 
     def _take_profits_path(self):
         from pathlib import Path
         return Path(self.config.data.storage_path) / "audit" / "take_profits.json"
 
     def _load_take_profits(self) -> dict[str, float]:
-        """Load persisted take-profit targets from disk."""
+        """Load persisted take-profit targets, pulling the S3 copy when reading."""
         import json
         path = self._take_profits_path()
+        self._sync_state_file(path)
         if not path.exists():
             return {}
         try:
@@ -566,6 +569,28 @@ class OrderExecutor:
         path = self._take_profits_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self._take_profits))
+        self._upload_state_file(path)
+
+    # ── State files shared with the dashboard ─────────────────────────────────
+    #
+    # trailing_stops.json and take_profits.json live under data/audit/ but were
+    # never uploaded, so the dashboard — which runs on another machine — saw no
+    # stops at all and reported every position as "Not tracked". They go to S3
+    # after each save now, and a reader pulls them before each load.
+
+    def _upload_state_file(self, path) -> None:
+        """Push a stop/take-profit state file to S3. Never raises."""
+        try:
+            self.store._s3_upload(path)
+        except Exception as exc:
+            logger.warning(f"[OrderExecutor] Could not upload {path.name}: {exc}")
+
+    def _sync_state_file(self, path) -> None:
+        """Pull a stop/take-profit state file from S3 before reading it."""
+        try:
+            self.store._s3_download(path)
+        except Exception as exc:
+            logger.debug(f"[OrderExecutor] Could not sync {path.name}: {exc}")
 
     def _cooldown_path(self):
         from pathlib import Path

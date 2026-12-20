@@ -13,6 +13,8 @@ _ROOT = Path(__file__).parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from dashboard.data_access import get_store, load_stop_state
+
 
 def risk_settings(cfg) -> dict:
     """
@@ -56,14 +58,10 @@ def render_stops_tp_page() -> None:
     c3.metric("Take-Profit Ratio", f"{settings['reward_risk_ratio']:.1f}:1")
     c4.metric("Position Check", f"Every {cfg.schedule.position_check_interval_min} min")
 
-    # ── Try to get live executor state
+    # ── Live executor state, as the bot last wrote it to S3
     st.subheader("Active Positions")
     try:
-        from src.execution.order_executor import OrderExecutor
-        executor = OrderExecutor(dry_run=True)
-
-        trailing = getattr(executor, "_trailing_stops", {})
-        take_profits = getattr(executor, "_take_profits", {})
+        trailing, take_profits = load_stop_state()
 
         if not trailing and not take_profits:
             st.info("No active trailing stops or take-profit targets. "
@@ -107,8 +105,7 @@ def render_stops_tp_page() -> None:
     # ── Recent audit showing stop/TP exits
     st.subheader("Recent Exits")
     try:
-        from src.ingestion.storage import ParquetStore
-        store = ParquetStore(cfg.data.storage_path)
+        store = get_store()
         audit = store.load_audit()
         if not audit.empty and "direction" in audit.columns:
             sells = audit[audit["direction"] == "SELL"].tail(20)

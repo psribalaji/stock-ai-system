@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -120,14 +120,57 @@ class Notifier:
         logger.info(f"[Notifier] {icon} {message}")
 
     def get_feed(self, limit: int = 50) -> pd.DataFrame:
-        """Load recent activity feed entries."""
+        """
+        Load recent activity feed entries, newest first.
+
+        Reads the S3 copy as well as the local files. The dashboard runs on a
+        different machine from the bot, so its local copy of the current month
+        holds only what that machine wrote — which, with notifications
+        suppressed off-server, is nothing. The merge is the same read-merge-
+        dedupe used when writing a row.
+
+        Args:
+            limit: Maximum number of entries to return.
+
+        Returns:
+            DataFrame of feed rows, or an empty one when there are none.
+        """
         files = sorted(self._log_path.glob("*.parquet"))
-        if not files:
+        months = [f.stem for f in files[-2:]]
+        for month in self._recent_months():
+            if month not in months:
+                months.append(month)
+
+        store = self._store()
+        frames: list[pd.DataFrame] = []
+        for month in months:
+            path = self._log_path / f"{month}.parquet"
+            if store is not None:
+                try:
+                    remote, status = store.s3_read_parquet(path)
+                    if status == "ok" and not remote.empty:
+                        frames.append(remote)
+                except Exception as e:
+                    logger.debug(f"[Notifier] Feed read from S3 failed for {month}: {e}")
+            local = self._read_local(path)
+            if not local.empty:
+                frames.append(local)
+
+        if not frames:
             return pd.DataFrame()
-        # Load last 2 files (current + previous month)
-        dfs = [pd.read_parquet(f) for f in files[-2:]]
-        df = pd.concat(dfs).sort_values("timestamp", ascending=False)
+
+        df = self._merge_rows(frames)
+        if df.empty:
+            return df
+        df = df.sort_values("timestamp", ascending=False)
         return df.head(limit).reset_index(drop=True)
+
+    @staticmethod
+    def _recent_months() -> list[str]:
+        """This month and last month, as YYYY-MM."""
+        today = datetime.now(timezone.utc)
+        previous = (today.replace(day=1) - timedelta(days=1))
+        return [today.strftime("%Y-%m"), previous.strftime("%Y-%m")]
 
     # ── Activity log ──────────────────────────────────────────────
 

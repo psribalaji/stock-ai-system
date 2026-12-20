@@ -165,6 +165,7 @@ class UniverseManager:
         df = self._load()
         now = datetime.now(timezone.utc)
         added = 0
+        changed: set[str] = set()
 
         # Shadow run: record what every source picked, then drop the candidates
         # that only a shadowed source found. Recording happens before the
@@ -238,6 +239,7 @@ class UniverseManager:
                                 f"(spike={st.trending_data.mention_spike:.1f}x, score={score:.2f})"
                             )
                         added += 1  # count as "surfaced" for the scan summary
+                        changed.add(st.ticker)
                         continue
 
                     # STATUS_EXPIRED — fall through to re-add as fresh candidate
@@ -264,6 +266,7 @@ class UniverseManager:
 
             df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
             added += 1
+            changed.add(st.ticker)
             status_label = "auto-approved" if auto else "candidate"
             logger.info(f"[UniverseManager] Added {status_label}: {st.ticker} "
                         f"(spike={st.trending_data.mention_spike:.1f}x, "
@@ -289,7 +292,7 @@ class UniverseManager:
                 pass
 
         if added > 0:
-            self._save(df)
+            self._save(df, changed=changed)
 
         return added
 
@@ -315,7 +318,7 @@ class UniverseManager:
 
         df.loc[mask, "status"]      = STATUS_APPROVED
         df.loc[mask, "approved_at"] = datetime.now(timezone.utc)
-        self._save(df)
+        self._save(df, changed={ticker})
         logger.info(f"[UniverseManager] Approved: {ticker}")
         try:
             from src.notifications import notify
@@ -344,7 +347,7 @@ class UniverseManager:
             return False
 
         df.loc[mask, "status"] = STATUS_IGNORED
-        self._save(df)
+        self._save(df, changed={ticker})
         logger.info(f"[UniverseManager] Ignored: {ticker}")
         try:
             from src.notifications import notify
@@ -377,7 +380,7 @@ class UniverseManager:
 
         if count > 0:
             df.loc[mask, "status"] = STATUS_EXPIRED
-            self._save(df)
+            self._save(df, changed=set(df.loc[mask, "ticker"].tolist()))
             logger.info(f"[UniverseManager] Expired {count} stale candidates")
 
         return count
@@ -457,9 +460,11 @@ class UniverseManager:
     # ── Internal I/O ──────────────────────────────────────────────────────────
 
     def _load(self) -> pd.DataFrame:
-        """Load watchlist.parquet — pulls from S3 if missing locally."""
-        if not self.watchlist_path.exists():
-            self._s3_download()
+        """
+        Load watchlist.parquet — pulls from S3 if missing locally, and re-checks
+        S3 for a newer copy when this process is a reader (the dashboard).
+        """
+        self._s3_download()
 
         if not self.watchlist_path.exists():
             return _empty_df()
@@ -474,9 +479,28 @@ class UniverseManager:
             logger.warning(f"[UniverseManager] Failed to load watchlist: {e}")
             return _empty_df()
 
-    def _save(self, df: pd.DataFrame) -> None:
-        """Save watchlist.parquet locally and upload to S3."""
+    def _save(self, df: pd.DataFrame, changed: Optional[set[str]] = None) -> None:
+        """
+        Save watchlist.parquet locally and upload to S3, merging first.
+
+        The watchlist is one object written from two places: the bot's scans and
+        the dashboard's Approve / Ignore / Remove buttons. Writing a whole frame
+        over the shared object replaces every row the other side added — a
+        dashboard approval could wipe a scan's new candidates, and a scan could
+        wipe the approval. So the rows this call changed are re-applied on top of
+        the current S3 copy, and everything else in S3 is kept.
+
+        Args:
+            df:      The full watchlist as this process now believes it.
+            changed: Tickers this call actually modified. Without it the frame is
+                     written as-is (no merge), which is only safe when nothing
+                     else can be writing.
+        """
         try:
+            upload = True
+            if changed:
+                df, upload = self._merge_with_remote(df, changed)
+
             self.watchlist_path.parent.mkdir(parents=True, exist_ok=True)
             df.to_parquet(
                 self.watchlist_path,
@@ -485,28 +509,98 @@ class UniverseManager:
                 index=False,
             )
             logger.debug(f"[UniverseManager] Saved watchlist ({len(df)} rows) → {self.watchlist_path}")
-            self._s3_upload()
+            if upload:
+                self._s3_upload()
+            else:
+                logger.warning(
+                    "[UniverseManager] Skipping watchlist upload — S3 copy "
+                    "unreadable, not overwriting it. Change kept locally."
+                )
         except Exception as e:
             logger.error(f"[UniverseManager] Failed to save watchlist: {e}")
+
+    def _merge_with_remote(
+        self, df: pd.DataFrame, changed: set[str]
+    ) -> tuple[pd.DataFrame, bool]:
+        """
+        Re-apply the changed rows on top of the current S3 watchlist.
+
+        Args:
+            df:      This process's full watchlist, already edited.
+            changed: Tickers whose rows in df must win.
+
+        Returns:
+            (merged frame, safe_to_upload). safe_to_upload is False when the S3
+            copy exists but could not be read, in which case uploading would
+            replace rows this process never saw.
+        """
+        if not self._sync:
+            return df, True
+
+        store = self._store()
+        if store is None:
+            return df, True
+
+        try:
+            remote, status = store.s3_read_parquet(self.watchlist_path)
+        except Exception as e:
+            logger.warning(f"[UniverseManager] Watchlist read from S3 failed: {e}")
+            return df, False
+
+        if status == "error":
+            return df, False
+        if status != "ok" or remote.empty:
+            return df, True
+
+        for col in _SCHEMA_COLS:
+            if col not in remote.columns:
+                remote[col] = None
+        remote = remote[_SCHEMA_COLS]
+
+        mine = df[df["ticker"].isin(changed)]
+        theirs = remote[~remote["ticker"].isin(changed)]
+        others = df[~df["ticker"].isin(changed) & ~df["ticker"].isin(remote["ticker"])]
+
+        merged = pd.concat([theirs, others, mine], ignore_index=True)
+        merged = merged.drop_duplicates(subset=["ticker"], keep="last")
+        logger.debug(
+            f"[UniverseManager] Merged watchlist: {len(remote)} in S3 + "
+            f"{len(changed)} changed here → {len(merged)} rows"
+        )
+        return merged.reset_index(drop=True), True
+
+    def _store(self):
+        """ParquetStore for the S3 sync, or None if it cannot be built."""
+        try:
+            from src.ingestion.storage import ParquetStore
+            return ParquetStore(str(self.watchlist_path.parent.parent))
+        except Exception as e:
+            logger.debug(f"[UniverseManager] No store for watchlist sync: {e}")
+            return None
 
     def _s3_upload(self) -> None:
         """Upload watchlist to S3 if sync is enabled."""
         if not self._sync:
             return
+        store = self._store()
+        if store is None:
+            return
         try:
-            from src.ingestion.storage import ParquetStore
-            store = ParquetStore(str(self.watchlist_path.parent.parent))
             store._s3_upload(self.watchlist_path)
         except Exception as e:
             logger.debug(f"[UniverseManager] S3 upload skipped: {e}")
 
     def _s3_download(self) -> None:
-        """Download watchlist from S3 if missing locally."""
+        """
+        Pull the watchlist from S3 when it is missing locally, and — for a
+        reader such as the dashboard — when the S3 copy is newer.
+        """
         if not self._sync:
             return
+        store = self._store()
+        if store is None:
+            return
         try:
-            from src.ingestion.storage import ParquetStore
-            store = ParquetStore(str(self.watchlist_path.parent.parent))
             store._s3_download(self.watchlist_path)
         except Exception as e:
             logger.debug(f"[UniverseManager] S3 download skipped: {e}")

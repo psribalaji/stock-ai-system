@@ -162,7 +162,10 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   writes and uploads — never append locally and upload over the top, which
   replaces every row the other writer added. When the S3 copy cannot be read the
   upload is skipped rather than risked, and the row waits locally for the next
-  write.
+  write. `data/discovery/watchlist.parquet` follows the same rule:
+  `UniverseManager._save(df, changed={...})` re-applies only the changed tickers
+  on top of the current S3 copy, so a dashboard approval cannot wipe a scan's new
+  candidates and a scan cannot wipe the approval.
 - The dashboard is READ-ONLY unless `STOCKAI_DASHBOARD_ALLOW_ACTIONS=1` is set
   (env var or Streamlit secret) — the opposite default to `STOCKAI_NOTIFY`,
   because the Streamlit Cloud copy is reachable by anyone with the link. Every
@@ -171,6 +174,15 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   switch, Go Live, both Config Editor saves, Discovery's Approve/Ignore/Remove
   and Run Scan Now. Read-only pages (Backtest included) need no check. A new
   action-shaped control goes behind the same gate.
+- The dashboard runs on Streamlit Cloud and the bot writes on the server, so
+  every shared object has a reader on another machine. `ParquetStore` fetches
+  only what is missing locally unless `refresh_reads` is on, which the dashboard
+  sets process-wide at startup via `dashboard.data_access.enable_fresh_reads()`
+  (env `STOCKAI_S3_REFRESH_READS`). In that mode a read re-checks S3 with a HEAD
+  at most once per 60s per object and replaces the local copy only when the
+  remote one is genuinely newer — never the other way round, so the writer's own
+  file is safe. A new file the bot writes and the dashboard shows needs BOTH an
+  upload after the save and an S3-aware read, not just the upload.
 - Dashboard pages that show risk limits read `cfg.effective_risk`, never
   `cfg.risk` — in live mode the bot trades on `live_risk`, and a page showing
   the paper stop tells you a stop sits where it does not.
