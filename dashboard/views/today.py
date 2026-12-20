@@ -346,14 +346,61 @@ def _load_history(start, end) -> tuple[pd.DataFrame, str, Optional[str]]:
     return frame, status, reason
 
 
+# How far before an asked-for day a close may be dated and still be that day's
+# close. It covers a weekend plus a holiday on either side; beyond that the
+# price belongs to a different week and is not an answer to the question.
+_PRICE_STALENESS_DAYS = 5
+
+
+def _price_on(bars: Optional[pd.DataFrame], when) -> Optional[float]:
+    """
+    The benchmark's close on a day, or None when these bars do not reach it.
+
+    The last close at or before `when`, but only when it is dated within
+    _PRICE_STALENESS_DAYS of it. Without that limit a stored file that stopped
+    months ago answers every question with its final row: the stored SPY history
+    ends wherever the last data sync left it, and the July close was being
+    returned as the close for a December date — a stale number presented as the
+    answer, which is the fallback this dashboard does not do. Out of reach is
+    None, and the caller shows no figure.
+
+    Args:
+        bars: OHLCV rows with "timestamp" and "close".
+        when: The day wanted.
+
+    Returns:
+        The close, or None when it cannot be had from these bars.
+    """
+    if bars is None or bars.empty or "timestamp" not in bars.columns:
+        return None
+    if when is None:
+        return None
+    days = pd.to_datetime(bars["timestamp"], utc=True).dt.date
+    upto = bars[days <= when]
+    if upto.empty:
+        return None
+    dated = days.loc[upto.index[-1]]
+    if (when - dated).days > _PRICE_STALENESS_DAYS:
+        return None
+    return float(upto.iloc[-1]["close"])
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _load_benchmark_window_pct(start, end, ticker: str) -> Optional[float]:
     """
     What the benchmark did between two dates, or None.
 
-    Tries stored history first and falls back to the broker's recent bars, since
-    the stored file stops wherever the last data sync left it. The closing price
-    is the latest quote when the window runs to today.
+    The dates are the two days the ACCOUNT'S result is measured between
+    (window_performance's opened_on and as_of), not the dates the reader picked.
+    They differ whenever the account has no record at an end of the window — a
+    year-to-date window on an account funded in June measured the account from
+    June and the market from January, which made a flat market look like a
+    double-digit gain the account had failed to keep up with.
+
+    Both prices are the same quantity asked of whatever source has it: stored
+    history first, then the broker's recent bars, since the stored file stops
+    wherever the last data sync left it. A day no source reaches is None rather
+    than the nearest price lying around.
     """
     try:
         from datetime import date as _date
@@ -363,27 +410,28 @@ def _load_benchmark_window_pct(start, end, ticker: str) -> Optional[float]:
         from src.ingestion.alpaca_client import AlpacaClient
         from src.ingestion.storage import ParquetStore
 
-        def _price_on(bars: pd.DataFrame, when) -> Optional[float]:
-            if bars is None or bars.empty or "timestamp" not in bars.columns:
-                return None
-            days = pd.to_datetime(bars["timestamp"], utc=True).dt.date
-            upto = bars[days <= when]
-            return float(upto.iloc[-1]["close"]) if not upto.empty else None
+        if start is None:
+            return None
 
         stored = ParquetStore(get_config().data.storage_path).load_ohlcv(ticker)
         client = AlpacaClient()
+        today = _date.today()
 
-        start_price = _price_on(stored, start) if start else None
-        if start_price is None and start:
-            span = (_date.today() - start).days + 5
-            start_price = _price_on(client.get_recent_bars(ticker, days=span), start)
+        def _close_on(when) -> Optional[float]:
+            price = _price_on(stored, when)
+            if price is not None:
+                return price
+            span = (today - when).days + 5
+            return _price_on(client.get_recent_bars(ticker, days=span), when)
+
+        start_price = _close_on(start)
         if start_price is None:
             return None
 
-        if end is None or end >= _date.today():
+        if end is None or end >= today:
             end_price = client.get_latest_price(ticker)
         else:
-            end_price = _price_on(stored, end)
+            end_price = _close_on(end)
         return benchmark_return(start_price, end_price)
     except Exception:
         return None
@@ -853,7 +901,11 @@ def _render_period(funding: pd.DataFrame) -> None:
             )
         return
 
-    bench = _load_benchmark_window_pct(start, end, BENCHMARK)
+    # Measured between the days the account's own result is measured between,
+    # not the dates the reader picked — see _load_benchmark_window_pct.
+    bench = _load_benchmark_window_pct(
+        window["opened_on"], window["as_of"], BENCHMARK
+    )
 
     cols = st.columns(3)
     cols[0].metric(
@@ -868,15 +920,17 @@ def _render_period(funding: pd.DataFrame) -> None:
     cols[1].metric(
         "Account value at the start",
         _fmt_money(window["opened"]),
-        help="What the account was worth the day before this stretch began. "
-             "The gain or loss beside it is measured from here.",
+        help="What the account was worth the day before this stretch began, "
+             "or on its first recorded day when there is nothing earlier. The "
+             "gain or loss beside it is measured from here.",
     )
     cols[2].metric(
         MARKET_LABEL,
         "—" if bench is None else f"{bench:+.1f}%",
-        help="What the US stock market as a whole did over the same dates, "
-             "measured by the S&P 500. It is the yardstick: holding it instead "
-             "of picking anything would have returned this.",
+        help="What the US stock market as a whole did over exactly the days "
+             "this account's own figure covers, measured by the S&P 500. It is "
+             "the yardstick: holding it instead of picking anything would have "
+             "returned this.",
     )
 
     points = window["points"]
@@ -893,7 +947,7 @@ def _render_period(funding: pd.DataFrame) -> None:
     if beat:
         st.caption(beat)
 
-    for line in period_lines(window, label):
+    for line in period_lines(window, label, asked_from=start):
         st.caption(line)
 
 
@@ -1014,9 +1068,32 @@ def _render_equity_chart(points: pd.DataFrame) -> None:
         st.line_chart(points.set_index("date")["equity"], height=180)
 
 
-def period_lines(window: dict, label: str) -> list[str]:
-    """The sentences under the window figures."""
+def period_lines(window: dict, label: str, asked_from=None) -> list[str]:
+    """
+    The sentences under the window figures.
+
+    Args:
+        window:    A window_performance() result.
+        label:     The window's name, as the reader picked it.
+        asked_from: The window's first date as asked for. When the account's
+                    record starts later, the figures measure a shorter stretch
+                    than the label promises and the reader is told so — a
+                    year-to-date figure on an account funded in June is a
+                    since-June figure, and the market beside it is measured
+                    over those same days.
+
+    Returns:
+        The caption lines, in the order they are shown.
+    """
     lines: list[str] = []
+
+    opened_on = window.get("opened_on")
+    if asked_from is not None and opened_on is not None and opened_on > asked_from:
+        lines.append(
+            f"The account has no record before {opened_on:%d %b %Y}, so this "
+            f"measures from then, not from {asked_from:%d %b %Y}. The market "
+            "figure covers the same days."
+        )
 
     flows = window.get("flows") or 0.0
     if flows:

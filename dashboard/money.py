@@ -359,13 +359,19 @@ def window_performance(
         end:     Last day, or None for everything available.
 
     Returns:
-        Dict with opened, closed, flows, pnl, pnl_pct, base, as_of, in_window,
-        points (the rows to chart) and days. The figures are None only when the
-        broker has no usable history at all.
+        Dict with opened, closed, flows, pnl, pnl_pct, base, opened_on, as_of,
+        in_window, points (the rows to chart) and days. The figures are None
+        only when the broker has no usable history at all.
+
+        opened_on and as_of are the two days the result is actually measured
+        between, which are not the window's own dates: the account may have no
+        record on either end. Anything compared against this result — a
+        benchmark above all — has to use those two days, or it is measuring a
+        different stretch of market.
     """
     blank = {"opened": None, "closed": None, "flows": 0.0, "pnl": None,
-             "pnl_pct": None, "base": None, "as_of": None, "in_window": False,
-             "points": pd.DataFrame(), "days": 0}
+             "pnl_pct": None, "base": None, "opened_on": None, "as_of": None,
+             "in_window": False, "points": pd.DataFrame(), "days": 0}
     if history is None or not isinstance(history, pd.DataFrame) or history.empty:
         return blank
     if "date" not in history.columns or "equity" not in history.columns:
@@ -419,6 +425,7 @@ def window_performance(
         "pnl": pnl,
         "pnl_pct": _pct(pnl, base),
         "base": base,
+        "opened_on": opened_day,
         "as_of": closed_day,
         "in_window": in_window,
         "points": inside[["date", "equity"]].reset_index(drop=True),
