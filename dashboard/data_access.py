@@ -33,11 +33,54 @@ if str(_ROOT) not in sys.path:
 # so two hours is four missed runs — long past a blip.
 STALE_AFTER = timedelta(hours=2)
 
+# The variable that puts ParquetStore into reader mode. Spelled out here rather
+# than imported from src: this runs at app import, and Streamlit Cloud has been
+# seen holding an older src.ingestion.storage in memory after a release, so
+# importing a symbol from it took the whole dashboard down with an ImportError.
+# A plain string cannot fail. storage_module_mismatch() below checks the two
+# spellings still agree and says so in the UI instead of crashing.
+REFRESH_ENV_VAR = "STOCKAI_S3_REFRESH_READS"
+
 
 def enable_fresh_reads() -> None:
     """Put this process into reader mode. Call once, at dashboard startup."""
-    from src.ingestion.storage import _REFRESH_ENV_VAR
-    os.environ.setdefault(_REFRESH_ENV_VAR, "1")
+    os.environ.setdefault(REFRESH_ENV_VAR, "1")
+
+
+def storage_module_mismatch() -> Optional[str]:
+    """
+    Check that the loaded src.ingestion.storage agrees with this module.
+
+    Catches a half-updated process — new dashboard code against an older src
+    held in memory — which otherwise shows up as an ImportError or, worse, as a
+    page that silently never refreshes.
+
+    Returns:
+        A short message to show the user, or None when the two agree.
+    """
+    try:
+        import importlib
+        # import_module reads sys.modules, so this sees the module the process
+        # actually has loaded — which is the thing being checked.
+        storage = importlib.import_module("src.ingestion.storage")
+    except Exception as exc:  # ImportError and anything else at import time
+        return f"Could not load the storage module ({exc}). Reboot the app."
+
+    name = getattr(storage, "REFRESH_ENV_VAR", None) or getattr(
+        storage, "_REFRESH_ENV_VAR", None
+    )
+    if name is None:
+        return (
+            "The loaded storage module is older than this dashboard "
+            "(no refresh setting). Data may not refresh until the app is "
+            "rebooted."
+        )
+    if name != REFRESH_ENV_VAR:
+        return (
+            "The dashboard and the storage module disagree about the refresh "
+            "setting. Reboot the app to pick up the current code."
+        )
+    return None
 
 
 def get_store():
@@ -52,10 +95,14 @@ def drop_cached_checks() -> None:
     Forget every recorded S3 freshness check.
 
     Wired to the sidebar Refresh button, so a refresh really goes back to S3
-    instead of waiting out the 60-second window.
+    instead of waiting out the 60-second window. A Refresh must never be able to
+    break the page, so an import failure here is swallowed.
     """
-    from src.ingestion.storage import invalidate_refresh_cache
-    invalidate_refresh_cache()
+    try:
+        from src.ingestion.storage import invalidate_refresh_cache
+        invalidate_refresh_cache()
+    except Exception as exc:
+        print(f"[dashboard] Could not clear the S3 check cache: {exc}")
 
 
 # ── Trailing stops and take-profits ───────────────────────────────

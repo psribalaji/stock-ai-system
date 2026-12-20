@@ -315,3 +315,79 @@ class TestFreshnessIndicator:
     def test_the_sidebar_shows_it(self):
         src = _source("app.py")
         assert "freshness(" in src and "last_bot_write" in src
+
+
+# ── 5. Surviving a half-updated process ───────────────────────────
+#
+# A hosted release took the dashboard down with an ImportError raised at app
+# import: dashboard code imported a private name from src.ingestion.storage
+# while Streamlit Cloud still held an older copy of that module in memory. The
+# page was correct on main; the import was the only thing that failed. These
+# pin the guard, with no network, no S3 and no live config.
+
+
+class TestStorageImportGuard:
+
+    def test_startup_does_not_import_anything_from_src(self):
+        """enable_fresh_reads() runs at app import — a string cannot fail."""
+        from dashboard.data_access import enable_fresh_reads, REFRESH_ENV_VAR
+        import os
+
+        with patch.dict(sys.modules, {"src.ingestion.storage": None}):
+            with patch.dict("os.environ", {k: v for k, v in os.environ.items()
+                                           if k != REFRESH_ENV_VAR}, clear=True):
+                enable_fresh_reads()                      # must not raise
+                assert os.environ[REFRESH_ENV_VAR] == "1"
+
+    def test_the_two_modules_agree_on_the_variable(self):
+        """The literal in the dashboard must match the one storage reads."""
+        from dashboard.data_access import REFRESH_ENV_VAR
+        from src.ingestion.storage import REFRESH_ENV_VAR as storage_name
+
+        assert REFRESH_ENV_VAR == storage_name
+
+    def test_the_old_private_name_still_resolves(self):
+        """Kept as an alias so anything importing it does not break."""
+        from src.ingestion.storage import _REFRESH_ENV_VAR, REFRESH_ENV_VAR
+
+        assert _REFRESH_ENV_VAR == REFRESH_ENV_VAR
+
+    def test_no_mismatch_in_a_healthy_process(self):
+        from dashboard.data_access import storage_module_mismatch
+
+        assert storage_module_mismatch() is None
+
+    def test_an_unimportable_storage_module_is_reported_not_raised(self):
+        from dashboard.data_access import storage_module_mismatch
+
+        with patch.dict(sys.modules, {"src.ingestion.storage": None}):
+            message = storage_module_mismatch()
+        assert message and "Reboot" in message
+
+    def test_an_older_storage_module_is_reported(self):
+        """Exactly the hosted failure: the loaded module predates the setting."""
+        from dashboard.data_access import storage_module_mismatch
+
+        stale = SimpleNamespace()                 # no REFRESH_ENV_VAR at all
+        with patch.dict(sys.modules, {"src.ingestion.storage": stale}):
+            message = storage_module_mismatch()
+        assert message and "older" in message
+
+    def test_a_renamed_variable_is_reported(self):
+        from dashboard.data_access import storage_module_mismatch
+
+        renamed = SimpleNamespace(REFRESH_ENV_VAR="SOMETHING_ELSE")
+        with patch.dict(sys.modules, {"src.ingestion.storage": renamed}):
+            message = storage_module_mismatch()
+        assert message and "disagree" in message
+
+    def test_refresh_button_cannot_break_the_page(self):
+        from dashboard.data_access import drop_cached_checks
+
+        with patch.dict(sys.modules, {"src.ingestion.storage": None}):
+            drop_cached_checks()                  # must not raise
+
+    def test_the_app_guards_its_startup_step(self):
+        src = _source("app.py")
+        assert "_STARTUP_WARNING" in src
+        assert "storage_module_mismatch()" in src

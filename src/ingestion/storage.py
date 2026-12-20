@@ -40,13 +40,18 @@ def invalidate_refresh_cache() -> None:
     _REMOTE_CHECKS.clear()
 
 
-_REFRESH_ENV_VAR = "STOCKAI_S3_REFRESH_READS"
+# Public: the dashboard switches reader mode on by setting this variable. It is
+# part of the contract between the two packages, so it is not underscored.
+# _REFRESH_ENV_VAR stays as an alias for anything that imported the old name.
+REFRESH_ENV_VAR = "STOCKAI_S3_REFRESH_READS"
+_REFRESH_ENV_VAR = REFRESH_ENV_VAR
+
 _ON_VALUES = {"1", "on", "true", "yes"}
 
 
 def _env_refresh_reads() -> bool:
     """Process-wide default for refresh_reads, set by the dashboard at startup."""
-    return os.environ.get(_REFRESH_ENV_VAR, "").strip().lower() in _ON_VALUES
+    return os.environ.get(REFRESH_ENV_VAR, "").strip().lower() in _ON_VALUES
 
 
 class ParquetStore:
