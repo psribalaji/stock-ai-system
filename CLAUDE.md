@@ -211,10 +211,19 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   No real amounts belong in code, comments, tests, commits or PR text — the
   repo is public.
 - A result "over a period" takes out any deposit or withdrawal dated inside the
-  window (`money.flows_between`), or new money reads as profit. The window
-  opens on the equity recorded the day BEFORE its first day — otherwise that
-  day's move is thrown away — which is why both ends of the flow sum are
-  inclusive. When the account held nothing at the start, the percentage is
+  window (`money.flows_between`), or new money reads as profit. Two rules hold
+  it together, and breaking either produces a plausible wrong number:
+  - The window opens on the equity recorded the day BEFORE its first day, so
+    `dashboard.views.today._load_history` fetches `_BASELINE_LOOKBACK_DAYS`
+    before the window (a Monday must see over the weekend). The extra days are
+    the baseline only; `window_performance` filters the window itself.
+  - Flows are counted from the day AFTER that opening value, never from the
+    window's first day. When the opening value is the first day inside the
+    window it already contains that day's deposit, and counting it again
+    doubled the all-time loss.
+  A window with no recorded day (a weekend, a holiday) reports the last
+  recorded day with `in_window` False and `as_of` naming it, rather than an
+  empty panel. When the account held nothing at the start, the percentage is
   against what was paid in during the window, and when even that is zero there
   is no percentage to show.
 - `dashboard/views/today.py` is the dashboard's home screen and the default

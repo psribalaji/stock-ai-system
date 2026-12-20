@@ -264,18 +264,20 @@ def period_bounds(label: str, today: Optional[date] = None) -> tuple[Optional[da
     return (end - timedelta(days=int(spec)), end)
 
 
-def flows_between(funding: Optional[pd.DataFrame], start, end) -> float:
+def flows_between(funding: Optional[pd.DataFrame], after, through) -> float:
     """
-    Cash paid in less cash taken out, over a window.
+    Cash paid in less cash taken out, after one date and up to another.
 
-    Both ends are included. The window's opening value is the equity recorded
-    *before* its first day, so money that arrived on that first day is money
-    that arrived inside the window and must not read as profit.
+    Measured against the day the window's opening value comes from, not against
+    the window's first day. Anything that arrived ON that opening day is already
+    inside the opening value, so counting it again would double it — which is
+    exactly what made the all-time result read as about twice the real loss.
 
     Args:
         funding: Rows from AlpacaClient.get_funding_history().
-        start:   First day of the window, or None for "from the beginning".
-        end:     Last day of the window, or None for "to the end".
+        after:   The opening value's date; movements on this day are already in
+                 it and are excluded. None counts everything up to `through`.
+        through: Last day to count, included. None counts to the end.
 
     Returns:
         Net cash movement, 0.0 when there was none or the history is unknown.
@@ -289,10 +291,10 @@ def flows_between(funding: Optional[pd.DataFrame], start, end) -> float:
     amounts = pd.to_numeric(funding["net_amount"], errors="coerce").fillna(0.0)
 
     mask = days.notna()
-    if start is not None:
-        mask &= days >= start
-    if end is not None:
-        mask &= days <= end
+    if after is not None:
+        mask &= days > after
+    if through is not None:
+        mask &= days <= through
     return float(amounts[mask].sum())
 
 
@@ -305,9 +307,19 @@ def window_performance(
     """
     What the account did over a window, with deposits taken out of the result.
 
-    The opening value is the last equity recorded *before* the window, when the
-    broker has one — otherwise the first inside it. Using the first day inside
-    the window would throw away that day's move.
+    Two rules, both learned the hard way:
+
+    * The opening value is the last equity recorded BEFORE the window, when the
+      broker has one — otherwise the first inside it. Using the first day inside
+      the window throws that day's move away.
+    * Deposits and withdrawals are counted from the day AFTER the opening value,
+      not from the window's first day. When the opening value comes from inside
+      the window it already contains anything paid in that day, and counting it
+      again doubled the all-time loss.
+
+    When the window holds no recorded day at all — a weekend, a holiday, a
+    stretch with no trading — the most recent recorded day is reported instead,
+    with as_of naming it and in_window False, rather than showing nothing.
 
     Args:
         history: AlpacaClient.get_portfolio_history() result.
@@ -316,12 +328,13 @@ def window_performance(
         end:     Last day, or None for everything available.
 
     Returns:
-        Dict with opened, closed, flows, pnl, pnl_pct, base, points (the rows to
-        chart) and days. Every figure is None when the window holds no data, so
-        the page can say "no data for this window" instead of showing zero.
+        Dict with opened, closed, flows, pnl, pnl_pct, base, as_of, in_window,
+        points (the rows to chart) and days. The figures are None only when the
+        broker has no usable history at all.
     """
     blank = {"opened": None, "closed": None, "flows": 0.0, "pnl": None,
-             "pnl_pct": None, "base": None, "points": pd.DataFrame(), "days": 0}
+             "pnl_pct": None, "base": None, "as_of": None, "in_window": False,
+             "points": pd.DataFrame(), "days": 0}
     if history is None or not isinstance(history, pd.DataFrame) or history.empty:
         return blank
     if "date" not in history.columns or "equity" not in history.columns:
@@ -330,22 +343,37 @@ def window_performance(
     frame = history.copy()
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.date
     frame = frame[frame["date"].notna()].sort_values("date")
+    if frame.empty:
+        return blank
 
     inside = frame
     if start is not None:
         inside = inside[inside["date"] >= start]
     if end is not None:
         inside = inside[inside["date"] <= end]
-    if inside.empty:
-        return blank
 
-    before = frame[frame["date"] < start] if start is not None else frame.iloc[:0]
-    opened = float(
-        before.iloc[-1]["equity"] if not before.empty else inside.iloc[0]["equity"]
-    )
+    in_window = not inside.empty
+    if not in_window:
+        # Nothing traded in the window. Report the most recent day the broker
+        # does have, so a Sunday reading of "1 day" shows Friday's move instead
+        # of an empty panel.
+        available = frame if end is None else frame[frame["date"] <= end]
+        if available.empty:
+            return blank
+        inside = available.tail(1)
+
+    closed_day = inside.iloc[-1]["date"]
     closed = float(inside.iloc[-1]["equity"])
 
-    flows = flows_between(funding, start, end)
+    earlier = frame[frame["date"] < inside.iloc[0]["date"]]
+    if not earlier.empty:
+        opened = float(earlier.iloc[-1]["equity"])
+        opened_day = earlier.iloc[-1]["date"]
+    else:
+        opened = float(inside.iloc[0]["equity"])
+        opened_day = inside.iloc[0]["date"]
+
+    flows = flows_between(funding, after=opened_day, through=closed_day)
     pnl = closed - opened - flows
 
     # Percent of the money that was actually at work. When the window opens
@@ -360,8 +388,10 @@ def window_performance(
         "pnl": pnl,
         "pnl_pct": _pct(pnl, base),
         "base": base,
+        "as_of": closed_day,
+        "in_window": in_window,
         "points": inside[["date", "equity"]].reset_index(drop=True),
-        "days": int(len(inside)),
+        "days": int(len(inside)) if in_window else 0,
     }
 
 
