@@ -25,6 +25,7 @@ and other", not as a clean trading result.
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Optional
 
 import pandas as pd
@@ -217,6 +218,150 @@ def summarise(
         # a pending settlement or an asset class this page does not add up, and
         # it is better to say so than to quietly show a number that is wrong.
         "checks": _checks(value, cash, totals["value"]),
+    }
+
+
+# ── Windows ───────────────────────────────────────────────────────
+#
+# "How did I do last week" is a different question from "how am I doing", and
+# answering it means taking out any money that was paid in or taken out during
+# the week — otherwise a deposit reads as a profit.
+
+# Presets for the picker, in the order they are shown. The value is the number
+# of days back, or a marker: "ytd" for the first of January, "all" for
+# everything the broker has, "custom" for a pair of dates the reader chooses.
+PERIODS: list[tuple[str, object]] = [
+    ("1 day", 1),
+    ("7 days", 7),
+    ("30 days", 30),
+    ("3 months", 90),
+    ("Year to date", "ytd"),
+    ("All time", "all"),
+    ("Custom", "custom"),
+]
+
+
+def period_bounds(label: str, today: Optional[date] = None) -> tuple[Optional[date], date]:
+    """
+    Start and end dates for a preset.
+
+    Args:
+        label: One of the labels in PERIODS.
+        today: Override for the current date (tests).
+
+    Returns:
+        (start, end). start is None for "All time", meaning "as far back as the
+        broker goes"; end is always today. ("Custom" also gives (None, today) —
+        the page asks for the dates instead.)
+    """
+    end = today or date.today()
+    spec = dict(PERIODS).get(label)
+
+    if spec == "ytd":
+        return (date(end.year, 1, 1), end)
+    if spec in ("all", "custom", None):
+        return (None, end)
+    return (end - timedelta(days=int(spec)), end)
+
+
+def flows_between(funding: Optional[pd.DataFrame], start, end) -> float:
+    """
+    Cash paid in less cash taken out, over a window.
+
+    Both ends are included. The window's opening value is the equity recorded
+    *before* its first day, so money that arrived on that first day is money
+    that arrived inside the window and must not read as profit.
+
+    Args:
+        funding: Rows from AlpacaClient.get_funding_history().
+        start:   First day of the window, or None for "from the beginning".
+        end:     Last day of the window, or None for "to the end".
+
+    Returns:
+        Net cash movement, 0.0 when there was none or the history is unknown.
+    """
+    if funding is None or not isinstance(funding, pd.DataFrame) or funding.empty:
+        return 0.0
+    if "date" not in funding.columns or "net_amount" not in funding.columns:
+        return 0.0
+
+    days = pd.to_datetime(funding["date"], errors="coerce").dt.date
+    amounts = pd.to_numeric(funding["net_amount"], errors="coerce").fillna(0.0)
+
+    mask = days.notna()
+    if start is not None:
+        mask &= days >= start
+    if end is not None:
+        mask &= days <= end
+    return float(amounts[mask].sum())
+
+
+def window_performance(
+    history: Optional[pd.DataFrame],
+    funding: Optional[pd.DataFrame] = None,
+    start=None,
+    end=None,
+) -> dict:
+    """
+    What the account did over a window, with deposits taken out of the result.
+
+    The opening value is the last equity recorded *before* the window, when the
+    broker has one — otherwise the first inside it. Using the first day inside
+    the window would throw away that day's move.
+
+    Args:
+        history: AlpacaClient.get_portfolio_history() result.
+        funding: AlpacaClient.get_funding_history() result.
+        start:   First day of the window, or None for everything available.
+        end:     Last day, or None for everything available.
+
+    Returns:
+        Dict with opened, closed, flows, pnl, pnl_pct, base, points (the rows to
+        chart) and days. Every figure is None when the window holds no data, so
+        the page can say "no data for this window" instead of showing zero.
+    """
+    blank = {"opened": None, "closed": None, "flows": 0.0, "pnl": None,
+             "pnl_pct": None, "base": None, "points": pd.DataFrame(), "days": 0}
+    if history is None or not isinstance(history, pd.DataFrame) or history.empty:
+        return blank
+    if "date" not in history.columns or "equity" not in history.columns:
+        return blank
+
+    frame = history.copy()
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.date
+    frame = frame[frame["date"].notna()].sort_values("date")
+
+    inside = frame
+    if start is not None:
+        inside = inside[inside["date"] >= start]
+    if end is not None:
+        inside = inside[inside["date"] <= end]
+    if inside.empty:
+        return blank
+
+    before = frame[frame["date"] < start] if start is not None else frame.iloc[:0]
+    opened = float(
+        before.iloc[-1]["equity"] if not before.empty else inside.iloc[0]["equity"]
+    )
+    closed = float(inside.iloc[-1]["equity"])
+
+    flows = flows_between(funding, start, end)
+    pnl = closed - opened - flows
+
+    # Percent of the money that was actually at work. When the window opens
+    # before the account was funded, the opening value is zero and what was paid
+    # in during the window is the base instead.
+    base = opened if opened > 0 else (flows if flows > 0 else None)
+
+    return {
+        "opened": opened,
+        "closed": closed,
+        "flows": flows,
+        "pnl": pnl,
+        "pnl_pct": _pct(pnl, base),
+        "base": base,
+        "points": inside[["date", "equity"]].reset_index(drop=True),
+        "days": int(len(inside)),
     }
 
 

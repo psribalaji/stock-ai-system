@@ -210,6 +210,13 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   open: a bare `+0` on a Sunday reads as a flat day instead of no day at all.
   No real amounts belong in code, comments, tests, commits or PR text — the
   repo is public.
+- A result "over a period" takes out any deposit or withdrawal dated inside the
+  window (`money.flows_between`), or new money reads as profit. The window
+  opens on the equity recorded the day BEFORE its first day — otherwise that
+  day's move is thrown away — which is why both ends of the flow sum are
+  inclusive. When the account held nothing at the start, the percentage is
+  against what was paid in during the window, and when even that is zero there
+  is no percentage to show.
 - `dashboard/views/today.py` is the dashboard's home screen and the default
   page. It only reads, and it stays cheap: the shadow-run line counts recorded
   picks and never scores them, because scoring fetches price history and this is
