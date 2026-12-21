@@ -42,9 +42,20 @@ fi
 
 # Restart the service
 sudo systemctl restart $SERVICE
-if [ $? -eq 0 ]; then
-    echo "$(date): Deployed $(git rev-parse --short HEAD) and restarted $SERVICE"
-else
+if [ $? -ne 0 ]; then
     echo "$(date): systemctl restart failed"
     exit 1
 fi
+echo "$(date): Deployed $(git rev-parse --short HEAD) and restarted $SERVICE"
+
+# Did the money still add up afterwards? Reads the account, alerts only when a
+# figure is blank or cash plus holdings disagrees with the account value, and
+# says nothing when all is well. Read-only: it places nothing and cancels
+# nothing. Its exit status is recorded here but never fails the deploy — the
+# release is already out, and a broker that would not answer is not a reason to
+# call the deploy broken.
+# STOCKAI_POST_DEPLOY is what permits the check to send an alert, and this is
+# the only place it is ever set: a hand-run of the script reports to the console
+# instead of to the channel.
+STOCKAI_POST_DEPLOY=1 $VENV/python "$REPO_DIR/scripts/post_deploy_check.py" "$(git rev-parse --short HEAD)"
+echo "$(date): post-deploy money check exited $?"
