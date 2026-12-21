@@ -1324,3 +1324,182 @@ def _atr_mult() -> float:
     """Trailing-stop ATR multiplier from config (tests must not hardcode it)."""
     from src.config import get_config
     return get_config().effective_risk.trailing_stop_atr_mult
+
+
+# ── News sentiment reaching the score ─────────────────────────────────────────
+
+class TestSentimentReachesTheScore:
+    """
+    The sentiment term was wired but never fed.
+
+    `decide()` called `score_all(raw_signals, ticker)` with no sentiment, so the
+    parameter took its default and the multiplier came out at exactly 1.00 on
+    every score ever computed — while the log line printed "sentiment=1.00",
+    which reads as a measurement. These tests pin both halves: a measurement
+    now reaches the score, and an absent one is carried as absent.
+    """
+
+    @pytest.fixture
+    def scorer(self):
+        return ConfidenceScorer()
+
+    @pytest.fixture
+    def raw_buy(self, buy_features):
+        return RawSignal(
+            direction="BUY",
+            strategy="momentum",
+            strength=0.75,
+            reason="test signal",
+            pattern="rsi_oversold_macd_cross_up",
+            features_snapshot=buy_features,
+        )
+
+    def test_positive_news_lifts_the_score(self, scorer, raw_buy):
+        bare = scorer.score(raw_buy, "TEST", sentiment_score=None)
+        good = scorer.score(raw_buy, "TEST", sentiment_score=1.0)
+
+        assert good.sentiment_multiplier == pytest.approx(1.10)
+        assert good.confidence > bare.confidence
+
+    def test_negative_news_lowers_it(self, scorer, raw_buy):
+        bare = scorer.score(raw_buy, "TEST", sentiment_score=None)
+        bad = scorer.score(raw_buy, "TEST", sentiment_score=-1.0)
+
+        assert bad.sentiment_multiplier == pytest.approx(0.90)
+        assert bad.confidence < bare.confidence
+
+    def test_the_multiplier_stays_inside_its_band(self, scorer, raw_buy):
+        """Absurd inputs cannot swing a score further than the band allows."""
+        for value in (-99.0, 99.0):
+            mult = scorer.score(raw_buy, "TEST", sentiment_score=value).sentiment_multiplier
+            assert 0.70 <= mult <= 1.10
+
+    def test_measured_neutral_is_marked_as_measured(self, scorer, raw_buy):
+        read_and_neutral = scorer.score(raw_buy, "TEST", sentiment_score=0.0)
+
+        assert read_and_neutral.sentiment_known is True
+        assert read_and_neutral.sentiment_multiplier == pytest.approx(1.0)
+
+    def test_an_unmeasured_sentiment_is_not_a_neutral_one(self, scorer, raw_buy):
+        """The whole point: 1.00 applied and 1.00 measured must be tellable apart."""
+        unknown = scorer.score(raw_buy, "TEST", sentiment_score=None)
+
+        assert unknown.sentiment_known is False
+        assert unknown.sentiment_multiplier == pytest.approx(1.0), (
+            "nothing is applied, so the score is the same as measured-neutral"
+        )
+
+    def test_an_unmeasured_sentiment_does_not_block_the_signal(self, scorer, raw_buy):
+        """
+        The deliberate choice: news is an adjustment, never a gate.
+
+        A quiet ticker or a news-API outage must not halt trading — the pipeline
+        ran without sentiment entirely until now. The gap is made visible, not
+        fatal.
+        """
+        unknown = scorer.score(raw_buy, "TEST", sentiment_score=None)
+        measured = scorer.score(raw_buy, "TEST", sentiment_score=0.0)
+
+        assert unknown.blocked == measured.blocked
+        assert "sentiment" not in unknown.block_reason.lower()
+
+    def test_the_stored_row_records_whether_it_was_measured(self, scorer, raw_buy):
+        rows = ConfidenceScorer.scored_signals_to_dataframe([
+            scorer.score(raw_buy, "TEST", sentiment_score=None),
+            scorer.score(raw_buy, "TEST", sentiment_score=0.0),
+        ])
+
+        assert "sentiment_known" in rows.columns, (
+            "a stored 1.00 is otherwise ambiguous forever"
+        )
+        assert list(rows["sentiment_known"]) == [False, True]
+
+    def test_score_all_applies_one_reading_to_every_strategy(self, scorer, raw_buy):
+        """The news is the same for all of a ticker's signals, so it is read once."""
+        scored = scorer.score_all([raw_buy, raw_buy], "TEST", sentiment_score=-0.5)
+
+        assert len(scored) == 2
+        assert all(s.sentiment_multiplier == pytest.approx(0.95) for s in scored)
+        assert all(s.sentiment_known for s in scored)
+
+    def test_score_all_without_a_reading_marks_them_unknown(self, scorer, raw_buy):
+        scored = scorer.score_all([raw_buy, raw_buy], "TEST")
+
+        assert all(s.sentiment_known is False for s in scored)
+
+
+class TestTheEngineReadsSentimentOncePerTicker:
+    """What `decide()` asks the news service for, and what it does when it fails."""
+
+    def _engine(self, news):
+        from unittest.mock import MagicMock
+
+        from src.execution.decision_engine import DecisionEngine
+        return DecisionEngine(risk_manager=MagicMock(), news_service=news)
+
+    def test_a_reading_is_passed_through(self):
+        from unittest.mock import MagicMock
+
+        news = MagicMock()
+        news.get_sentiment_summary.return_value = {
+            "article_count": 4, "avg_sentiment": 0.5,
+        }
+
+        assert self._engine(news)._sentiment_for("TEST") == pytest.approx(0.5)
+        news.get_sentiment_summary.assert_called_once_with("TEST")
+
+    def test_no_articles_reads_as_unmeasured_not_neutral(self):
+        from unittest.mock import MagicMock
+
+        news = MagicMock()
+        news.get_sentiment_summary.return_value = {
+            "article_count": 0, "avg_sentiment": 0.0,
+        }
+
+        assert self._engine(news)._sentiment_for("TEST") is None, (
+            "get_sentiment_summary returns 0.0 for an empty frame — that is a "
+            "placeholder, not a measurement, and must not score as one"
+        )
+
+    def test_a_failed_read_reads_as_unmeasured(self):
+        from unittest.mock import MagicMock
+
+        news = MagicMock()
+        news.get_sentiment_summary.side_effect = RuntimeError("finnhub is down")
+
+        assert self._engine(news)._sentiment_for("TEST") is None
+
+    def test_articles_without_a_value_read_as_unmeasured(self):
+        from unittest.mock import MagicMock
+
+        news = MagicMock()
+        news.get_sentiment_summary.return_value = {
+            "article_count": 7, "avg_sentiment": None,
+        }
+
+        assert self._engine(news)._sentiment_for("TEST") is None
+
+    def test_a_failed_read_says_so_in_the_brokers_own_words(self):
+        """
+        A silent None is how this got missed for 38,000 scores.
+
+        loguru does not route through caplog, so the message is captured from a
+        sink of our own.
+        """
+        from unittest.mock import MagicMock
+
+        from loguru import logger
+
+        said: list[str] = []
+        sink = logger.add(said.append, level="WARNING")
+        try:
+            news = MagicMock()
+            news.get_sentiment_summary.side_effect = RuntimeError("finnhub is down")
+            assert self._engine(news)._sentiment_for("TEST") is None
+        finally:
+            logger.remove(sink)
+
+        joined = " ".join(said)
+        assert "sentiment unavailable" in joined
+        assert "finnhub is down" in joined, "the cause, not just the symptom"
+        assert "TEST" in joined

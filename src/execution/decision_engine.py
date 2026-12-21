@@ -65,17 +65,64 @@ class DecisionEngine:
         self,
         risk_manager: Optional[RiskManager] = None,
         llm_service=None,
+        news_service=None,
     ) -> None:
         """
         Args:
             risk_manager: Optional shared RiskManager (allows circuit breaker state to persist)
             llm_service:  Optional LLMAnalysisService (skipped if None — no API key needed in tests)
+            news_service: Optional NewsService for the sentiment term of the
+                          confidence score. None means it is built on first use;
+                          pass one in tests to keep the scorer off the network.
         """
         self.config   = get_config()
         self.detector = SignalDetector()
         self.scorer   = ConfidenceScorer()
         self.risk     = risk_manager or RiskManager()
         self.llm      = llm_service  # None is fine — LLM is enrichment only
+        self.news     = news_service
+
+    def _sentiment_for(self, ticker: str) -> Optional[float]:
+        """
+        Measured news sentiment for a ticker, or None when there is none.
+
+        None is returned for three different situations, and each is logged in
+        its own words rather than folded into a neutral score:
+          - no stored articles for the ticker,
+          - the stored sentiment column is unusable,
+          - the read itself failed.
+
+        Returns:
+            Average sentiment in -1.0..1.0, or None when it cannot be measured.
+        """
+        try:
+            if self.news is None:
+                from src.ingestion.news_service import NewsService
+                self.news = NewsService()
+            summary = self.news.get_sentiment_summary(ticker)
+        except Exception as exc:
+            logger.warning(
+                f"[DecisionEngine] {ticker}: news sentiment unavailable "
+                f"({type(exc).__name__}: {exc}) — scoring without it"
+            )
+            return None
+
+        if not summary or not summary.get("article_count"):
+            # Not an error, and not neutral either: there is nothing to read.
+            logger.debug(
+                f"[DecisionEngine] {ticker}: no recent articles — "
+                f"scoring without a sentiment adjustment"
+            )
+            return None
+
+        value = summary.get("avg_sentiment")
+        if value is None:
+            logger.warning(
+                f"[DecisionEngine] {ticker}: {summary['article_count']} articles "
+                f"but no sentiment value — scoring without it"
+            )
+            return None
+        return float(value)
 
     def decide(
         self,
@@ -112,7 +159,12 @@ class DecisionEngine:
             return []
 
         # ── Step 2: Score confidence ──────────────────────────────────
-        scored_signals = self.scorer.score_all(raw_signals, ticker)
+        # Sentiment is read once per ticker, not once per strategy: the news is
+        # the same for all of them, and one read keeps the free tier intact.
+        sentiment = self._sentiment_for(ticker)
+        scored_signals = self.scorer.score_all(
+            raw_signals, ticker, sentiment_score=sentiment
+        )
         passed = [s for s in scored_signals if not s.blocked]
         if not passed:
             logger.info(f"[DecisionEngine] All signals blocked (low confidence) for {ticker}")
