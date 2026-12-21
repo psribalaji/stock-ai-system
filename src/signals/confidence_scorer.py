@@ -38,6 +38,11 @@ class ScoredSignal:
     blocked: bool               # True if confidence < min_confidence
     block_reason: str
     features_snapshot: dict
+    # False when news sentiment could not be measured for this ticker. The
+    # multiplier is then 1.0 because nothing was applied — NOT because the news
+    # was read and found neutral. Those are different facts and a reader of a
+    # stored score has to be able to tell them apart.
+    sentiment_known: bool = True
 
 
 class ConfidenceScorer:
@@ -101,7 +106,7 @@ class ConfidenceScorer:
         signal: RawSignal,
         ticker: str,
         features: Optional[dict] = None,
-        sentiment_score: float = 0.0,
+        sentiment_score: Optional[float] = None,
     ) -> ScoredSignal:
         """
         Compute final confidence score for a single raw signal.
@@ -110,7 +115,11 @@ class ConfidenceScorer:
             signal:          RawSignal from a strategy
             ticker:          Ticker symbol
             features:        Optional feature dict (uses signal.features_snapshot if not given)
-            sentiment_score: -1.0 to 1.0 from LLM sentiment analysis (0.0 = neutral)
+            sentiment_score: -1.0 to 1.0 of measured news sentiment, where 0.0
+                             means the news WAS read and came out neutral. None
+                             means it could not be measured — no articles, or the
+                             read failed — and no sentiment adjustment is applied.
+                             None and 0.0 must not be conflated: see below.
 
         Returns:
             ScoredSignal with final confidence and block status.
@@ -134,8 +143,26 @@ class ConfidenceScorer:
         vol_mult = 1.05 if high_volume else 0.98
 
         # 4. Sentiment adjustment: map -1.0..1.0 → 0.70..1.10
-        sentiment_mult = 1.0 + (sentiment_score * 0.10)
-        sentiment_mult = max(0.70, min(1.10, sentiment_mult))
+        #
+        # An unmeasured sentiment is not a neutral one. Applying 1.0 and calling
+        # it neutral is the stand-in this repo does not do: for over 38,000
+        # scores the multiplier read exactly 1.00 because nothing was ever
+        # passed in, and the log line said "sentiment=1.00" each time, so a dead
+        # input looked like a working one. Unknown is now carried as unknown.
+        #
+        # Unknown does not block the signal. News sentiment is a ±10% adjustment
+        # and never a gate, and the pipeline has traded without it entirely until
+        # now; turning a quiet ticker or a Finnhub outage into a trading halt
+        # would be a worse failure than trading without the adjustment. What
+        # changes is that the gap is visible — in the log line, on the signal and
+        # in the stored score — instead of being indistinguishable from news that
+        # was read and found neutral.
+        sentiment_known = sentiment_score is not None
+        if sentiment_known:
+            sentiment_mult = 1.0 + (sentiment_score * 0.10)
+            sentiment_mult = max(0.70, min(1.10, sentiment_mult))
+        else:
+            sentiment_mult = 1.0
 
         # 5. Final confidence (clamped)
         final = min(1.0, max(0.0, base * regime_mult * vol_mult * sentiment_mult))
@@ -159,7 +186,9 @@ class ConfidenceScorer:
             logger.info(
                 f"[ConfidenceScorer] {ticker}/{signal.strategy} {signal.direction}: "
                 f"confidence={final:.3f} (base={base:.3f}, regime={regime_mult}, "
-                f"vol={vol_mult}, sentiment={sentiment_mult:.2f})"
+                f"vol={vol_mult}, sentiment="
+                + (f"{sentiment_mult:.2f})" if sentiment_known
+                   else "not measured — no adjustment applied)")
             )
 
         return ScoredSignal(
@@ -177,19 +206,25 @@ class ConfidenceScorer:
             blocked=blocked,
             block_reason=block_reason,
             features_snapshot=feats,
+            sentiment_known=sentiment_known,
         )
 
     def score_all(
         self,
         signals: List[RawSignal],
         ticker: str,
+        sentiment_score: Optional[float] = None,
     ) -> List[ScoredSignal]:
         """
         Score all signals for a ticker. HOLD signals are skipped.
 
         Args:
-            signals: List of RawSignal from SignalDetector
-            ticker:  Ticker symbol
+            signals:         List of RawSignal from SignalDetector
+            ticker:          Ticker symbol
+            sentiment_score: Measured news sentiment for this ticker, or None
+                             when it could not be measured. Fetched once per
+                             ticker by the caller and applied to every signal,
+                             since the news does not change between strategies.
 
         Returns:
             List of ScoredSignal (excludes HOLDs and blocked signals).
@@ -198,7 +233,7 @@ class ConfidenceScorer:
         for raw in signals:
             if raw.direction == "HOLD":
                 continue
-            scored = self.score(raw, ticker)
+            scored = self.score(raw, ticker, sentiment_score=sentiment_score)
             results.append(scored)
         return results
 
@@ -309,6 +344,9 @@ class ConfidenceScorer:
                 "regime_multiplier": s.regime_multiplier,
                 "volume_multiplier": s.volume_multiplier,
                 "sentiment_multiplier": s.sentiment_multiplier,
+                # Without this a stored 1.00 is ambiguous forever: read and
+                # neutral, or never read at all.
+                "sentiment_known":   s.sentiment_known,
                 "reason":            s.reason,
                 "blocked":           s.blocked,
                 "block_reason":      s.block_reason,

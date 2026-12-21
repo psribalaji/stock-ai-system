@@ -343,6 +343,20 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   exits slowest to confirm — in practice the largest losses, which move fastest
   at the open — were the only ones the bot could buy straight back. Anything a
   new exit path does must be done by both.
+- The confidence score's sentiment term takes `None` for "not measured" and
+  `0.0` for "the news was read and came out neutral", and the two must never be
+  conflated. `DecisionEngine._sentiment_for()` reads it once per ticker and
+  returns None — logging which of the three cases it was — when there are no
+  articles, when the stored value is unusable, or when the read failed;
+  `NewsService.get_sentiment_summary()` reports `avg_sentiment: 0.0` for an
+  empty frame, which is a placeholder and must not be scored as a measurement.
+  An unmeasured sentiment applies no adjustment and does NOT block the signal:
+  news is a ±10% adjustment and never a gate, and a quiet ticker or a Finnhub
+  outage must not halt trading. What it does is stay visible — the log line
+  reads "sentiment=not measured", `ScoredSignal.sentiment_known` is False and
+  the stored row carries it — because for over 38,000 scores the parameter was
+  never passed at all, the multiplier read exactly 1.00 every time, and a dead
+  input was indistinguishable from a working one.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 
