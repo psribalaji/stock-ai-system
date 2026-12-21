@@ -302,6 +302,21 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   rather than raising, so a missing file renders an empty state. A distance that
   cannot be computed is `None`, never `0` — "no stop recorded" and "stop at
   zero" are different things.
+- `tests/fixtures_account.py` is one invented account shaped like a real one:
+  funded ONCE mid-June and never topped up, fractional quantities, weekends and
+  public holidays absent from the equity history, a quiet stretch, a drawdown and
+  a recovery, and cash that makes "cash + holdings = account value" hold. Every
+  window bug that reached the hosted page needed one of those shapes, so a money
+  or period change is covered there (`tests/test_money_realistic.py`) as well as
+  in `tests/test_money.py`, which stays small and arithmetic. A day's value does
+  not depend on the range requested — a fixture that recomputes per window
+  measures itself. All amounts are invented; nothing from the real account.
+- `tests/test_broker_account.py` pins that one `TradingClient` is built from one
+  mode and one pair of keys and that every account call goes through it, so the
+  theory that different reads were hitting different accounts can never become
+  true. It counts `TradingClient(` in the class source and fails when a new
+  public method is neither listed as an account call nor excluded, so the check
+  does not quietly stop covering the client as it grows.
 - Tests never reach the shared S3 bucket. `tests/conftest.py` makes
   `ParquetStore._s3_upload` a no-op and `_get_s3` raise, because several tests
   build a real store against the repo's own `data/` with sync on — so a save
