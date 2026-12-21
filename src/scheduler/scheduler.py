@@ -479,6 +479,20 @@ class TradingScheduler:
                         if self.executor is not None:
                             self.executor.remove_trailing_stop(ticker)
                             self.executor.remove_take_profit(ticker)
+                            # And block re-entry, exactly as the stop-loss path does.
+                            # This path catches the exits that path missed — a SELL
+                            # whose fill confirmed later than the wait allowed. The
+                            # position closed for the same reason and deserves the
+                            # same cooling-off; without it the worst exits, the ones
+                            # slowest to confirm, were the only ones the bot could
+                            # buy straight back.
+                            from datetime import timezone as _tz
+                            self.executor._cooldown_exits[ticker] = datetime.now(_tz.utc)
+                            self.executor._save_cooldowns()
+                            logger.info(
+                                f"[Scheduler] Cooldown set for {ticker} — "
+                                f"re-entry blocked for 4h after broker-closed exit"
+                            )
             except Exception as _bc_exc:
                 logger.debug(f"[Scheduler] Broker-closed check failed: {_bc_exc}")
 

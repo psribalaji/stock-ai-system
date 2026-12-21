@@ -292,6 +292,15 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   build a real store against the repo's own `data/` with sync on — so a save
   inside a test used to upload over an object the live bot shares. Inject a fake
   client (see `tests/test_fresh_reads.py`) rather than lifting the guard.
+- A position leaves by one of two paths and must look the same either way. The
+  stop-loss path records the exit when it sees the fill; when the fill confirms
+  later than the wait allows, that path records nothing and the broker-closed
+  reconciliation in `job_position_check` writes the exit on a later cycle. Both
+  write the exit, clear the trailing stop and take-profit, AND set the 4-hour
+  re-entry cooldown. The cooldown was missing from the second path, so the
+  exits slowest to confirm — in practice the largest losses, which move fastest
+  at the open — were the only ones the bot could buy straight back. Anything a
+  new exit path does must be done by both.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 

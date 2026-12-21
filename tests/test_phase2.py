@@ -698,3 +698,110 @@ class TestPositionCheckExitConfirmation:
 
         alpaca.submit_market_order.assert_called_once()
         s.store.close_open_trade.assert_not_called()
+
+
+class TestBrokerClosedExitBlocksReEntry:
+    """
+    A late-confirming exit must cool off like any other.
+
+    The stop-loss path sets a 4-hour re-entry block when it sees the fill. When
+    the fill confirms after the wait has given up, that path records nothing and
+    the broker-closed reconciliation writes the exit instead — and it used to
+    write no cooldown with it. The effect was backwards: the exits slowest to
+    confirm, which in practice were the largest losses, were the only ones the
+    bot could buy straight back on the next cycle.
+    """
+
+    def _held_elsewhere(self, scheduler, ticker="NVDA", exit_price=50.25):
+        """An audit entry for a position Alpaca no longer reports."""
+        import datetime as dt
+
+        scheduler.store.get_open_trade_entries.return_value = {
+            ticker: dt.datetime(2026, 12, 21, 14, 0, tzinfo=dt.timezone.utc)
+        }
+        alpaca = MagicMock()
+        alpaca._trading_client.get_all_positions.return_value = []
+        alpaca.get_last_filled_sell.return_value = exit_price
+        alpaca.get_latest_price.return_value = exit_price
+        return alpaca
+
+    def test_the_exit_is_written_for_a_position_the_broker_has_closed(
+            self, scheduler_with_executor):
+        s = scheduler_with_executor
+        alpaca = self._held_elsewhere(s)
+
+        _run_position_check(s, alpaca)
+
+        s.store.close_open_trade.assert_called_once_with("NVDA", 50.25, "broker_closed")
+
+    def test_it_now_blocks_re_entry_too(self, scheduler_with_executor):
+        s = scheduler_with_executor
+        alpaca = self._held_elsewhere(s)
+
+        _run_position_check(s, alpaca)
+
+        assert "NVDA" in s.executor._cooldown_exits, (
+            "a position closed this way can otherwise be bought straight back"
+        )
+        s.executor._save_cooldowns.assert_called()
+
+    def test_the_block_is_the_same_gate_the_stop_loss_path_uses(
+            self, scheduler_with_executor):
+        """Not a second rule: the existing BUY gate, reached by the other path."""
+        import datetime as dt
+
+        s = scheduler_with_executor
+        _run_position_check(s, self._held_elsewhere(s))
+
+        decision = MagicMock()
+        decision.direction = "BUY"
+        decision.ticker = "NVDA"
+        decision.confidence = 0.99
+        decision.entry_price = 100.0
+        decision.quantity = 1.0
+
+        # The gate is skipped wholesale in dry run, so exercise it for real
+        # against a broker that holds nothing and quotes the signal price.
+        client = MagicMock()
+        client.get_positions.return_value = pd.DataFrame()
+        client.get_latest_price.return_value = 100.0
+        s.executor.dry_run = False
+        s.executor._get_client = MagicMock(return_value=client)
+
+        now = dt.datetime.now(dt.timezone.utc)
+
+        s.executor._cooldown_exits["NVDA"] = now - dt.timedelta(hours=3, minutes=59)
+        blocked = s.executor._check_position(decision)
+        assert "cooldown" in blocked.lower(), blocked
+
+        s.executor._cooldown_exits["NVDA"] = now - dt.timedelta(hours=4, minutes=1)
+        assert "cooldown" not in s.executor._check_position(decision).lower(), (
+            "four hours on, the block lifts — the same window as a stop-loss exit"
+        )
+
+    def test_a_position_still_held_is_not_cooled_off(self, scheduler_with_executor):
+        """The reconciliation only fires for positions the broker has let go."""
+        s = scheduler_with_executor
+        import datetime as dt
+        s.store.get_open_trade_entries.return_value = {
+            "NVDA": dt.datetime(2026, 12, 21, 14, 0, tzinfo=dt.timezone.utc)
+        }
+        alpaca = MagicMock()
+        alpaca._trading_client.get_all_positions.return_value = [_fake_position("NVDA")]
+        alpaca.get_last_filled_sell.return_value = 50.25
+        alpaca.get_latest_price.return_value = 100.0
+
+        _run_position_check(s, alpaca)
+
+        assert "NVDA" not in s.executor._cooldown_exits
+        s.store.close_open_trade.assert_not_called()
+
+    def test_no_cooldown_when_no_sell_fill_can_be_found(self, scheduler_with_executor):
+        """No confirmed sell means no exit, so nothing to cool off from."""
+        s = scheduler_with_executor
+        alpaca = self._held_elsewhere(s, exit_price=None)
+
+        _run_position_check(s, alpaca)
+
+        s.store.close_open_trade.assert_not_called()
+        assert "NVDA" not in s.executor._cooldown_exits
