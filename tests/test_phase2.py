@@ -24,7 +24,7 @@ from src.monitoring.model_monitor import (
     ModelMonitor,
     StrategyMetrics,
 )
-from src.scheduler.scheduler import TradingScheduler, _is_market_hours, _is_weekend
+from src.scheduler.scheduler import ET, TradingScheduler, _is_market_hours, _is_weekend
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -805,3 +805,126 @@ class TestBrokerClosedExitBlocksReEntry:
 
         s.store.close_open_trade.assert_not_called()
         assert "NVDA" not in s.executor._cooldown_exits
+
+
+class TestTheScheduleIsOnTheClock:
+    """
+    A deploy restart must not push the next run back.
+
+    The recurring jobs used IntervalTrigger, which counts from the moment the
+    process starts. Every deploy restarted the clock, so on a day of frequent
+    deploys the scoring cycles drifted and thinned out — a restart at :45 moved
+    the next 30-minute cycle from :00 to :15, and the next deploy moved it
+    again. Anchored to the hour, a restart costs at most the one run that was
+    due while the process was down.
+    """
+
+    _ON_THE_CLOCK = ("signal_pipeline", "position_check", "discovery_intraday")
+
+    def test_the_recurring_jobs_do_not_measure_from_process_start(self, scheduler):
+        from apscheduler.triggers.interval import IntervalTrigger
+
+        for job_id in self._ON_THE_CLOCK:
+            job = scheduler._scheduler.get_job(job_id)
+            if job is None:
+                continue  # discovery is off in this config
+            assert not isinstance(job.trigger, IntervalTrigger), (
+                f"{job_id} still counts from process start"
+            )
+
+    def test_a_restart_does_not_move_the_next_run(self, scheduler):
+        """The point of the change, stated as the property it guarantees."""
+        import datetime as dt
+
+        job = scheduler._scheduler.get_job("signal_pipeline")
+        before = dt.datetime(2026, 12, 21, 11, 45, 0, tzinfo=ET)
+
+        # Two processes that started at different moments agree on the next run,
+        # because the trigger is a function of the clock, not of start time.
+        first = job.trigger.get_next_fire_time(None, before)
+        after_restart = job.trigger.get_next_fire_time(
+            None, before + dt.timedelta(seconds=12)
+        )
+
+        assert first == after_restart
+        assert first.minute % scheduler.config.schedule.signal_interval_min == 0
+
+    def test_the_stop_check_lands_on_the_clock_too(self, scheduler):
+        import datetime as dt
+
+        job = scheduler._scheduler.get_job("position_check")
+        nxt = job.trigger.get_next_fire_time(
+            None, dt.datetime(2026, 12, 21, 11, 2, 30, tzinfo=ET)
+        )
+
+        gap = scheduler.config.schedule.position_check_interval_min
+        assert nxt.minute % gap == 0 and nxt.second == 0
+
+    def test_lateness_inside_the_process_is_tolerated_once(self, scheduler):
+        """
+        coalesce collapses several late fires into one; the grace window allows
+        a short delay at all.
+
+        These settings do NOT make up a run lost to a restart: the job store is
+        MemoryJobStore, so each start registers the jobs afresh and computes the
+        next fire from now. A run due during downtime is skipped — deliberately,
+        since a catch-up cycle would recompute from current prices anyway and so
+        would just be an extra cycle at an arbitrary minute.
+        """
+        for job_id in self._ON_THE_CLOCK:
+            job = scheduler._scheduler.get_job(job_id)
+            if job is None:
+                continue
+            assert job.coalesce is True, f"{job_id} would burst after an outage"
+            assert job.misfire_grace_time >= 60, (
+                f"{job_id} would silently skip a run missed across a restart"
+            )
+
+    def test_an_interval_that_divides_the_hour_becomes_clock_times(self):
+        from src.scheduler.scheduler import clock_aligned_trigger
+
+        for minutes in (1, 5, 15, 30):
+            trigger = clock_aligned_trigger(minutes)
+            assert trigger is not None
+            assert str(minutes) in str(trigger)
+
+    def test_hourly_is_the_top_of_the_hour_not_an_invalid_step(self):
+        """"*/60" is rejected by APScheduler, so 60 has to mean minute zero."""
+        from src.scheduler.scheduler import clock_aligned_trigger
+
+        trigger = clock_aligned_trigger(60)
+
+        assert trigger is not None and "minute='0'" in str(trigger)
+
+    def test_an_interval_that_does_not_divide_the_hour_keeps_the_interval(self):
+        """
+        "*/7" fires at :00..:56 then waits 11 minutes — worse than what it
+        replaces, so those keep the old trigger and say so.
+        """
+        from src.scheduler.scheduler import clock_aligned_trigger
+
+        for minutes in (7, 45, 90, 0, -5):
+            assert clock_aligned_trigger(minutes) is None
+
+    def test_an_inexpressible_interval_is_announced_not_silently_kept(self, scheduler):
+        from loguru import logger
+
+        said: list[str] = []
+        sink = logger.add(said.append, level="WARNING")
+        try:
+            trigger = scheduler._every(7, "signal_pipeline")
+        finally:
+            logger.remove(sink)
+
+        from apscheduler.triggers.interval import IntervalTrigger
+        assert isinstance(trigger, IntervalTrigger)
+        joined = " ".join(said)
+        assert "does not divide the hour" in joined and "signal_pipeline" in joined
+
+    def test_the_fixed_time_jobs_are_untouched(self, scheduler):
+        """data_sync, drift and recalibration were already on the clock."""
+        from apscheduler.triggers.cron import CronTrigger
+
+        for job_id in ("data_sync", "drift_check", "recalibrate"):
+            job = scheduler._scheduler.get_job(job_id)
+            assert isinstance(job.trigger, CronTrigger)

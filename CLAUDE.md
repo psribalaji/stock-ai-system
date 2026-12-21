@@ -357,6 +357,19 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   the stored row carries it — because for over 38,000 scores the parameter was
   never passed at all, the multiplier read exactly 1.00 every time, and a dead
   input was indistinguishable from a working one.
+- The recurring scheduler jobs are anchored to the clock, not to process
+  start: `TradingScheduler._every()` turns an interval into
+  `CronTrigger(minute="*/N")` via `clock_aligned_trigger()`, so a deploy
+  restart cannot push the next run back. With `IntervalTrigger` each restart
+  began the interval again, and on a day of frequent deploys the scoring cycles
+  drifted and thinned out. An interval that does not divide the hour cannot be
+  expressed this way (`*/7` fires :00 to :56 then waits 11 minutes) and keeps
+  the interval, saying so at WARNING rather than running a lopsided schedule.
+  `coalesce` and `misfire_grace_time` cover lateness inside the RUNNING process
+  only; the job store is `MemoryJobStore`, so each start registers the jobs
+  afresh and a run due during downtime is skipped, not made up — which is right
+  here, since a catch-up cycle recomputes from current prices and would just be
+  an extra cycle at an arbitrary minute.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 

@@ -35,6 +35,44 @@ from src.monitoring.model_monitor import ModelMonitor, DriftReport
 
 ET = ZoneInfo("America/New_York")
 
+
+def clock_aligned_trigger(minutes: int) -> Optional[CronTrigger]:
+    """
+    A trigger that fires at fixed minutes past the hour, or None.
+
+    An IntervalTrigger counts from the moment the process starts, so every
+    deploy restart pushes the next run back by up to the whole interval. On a
+    day of frequent deploys the scoring cycles thin out exactly when they are
+    being watched. Anchored to the clock, a restart costs at most the single run
+    that was due while the process was down.
+
+    Only intervals that divide the hour are expressible this way: "*/7" would
+    fire at :00 through :56 and then wait 11 minutes across the hour boundary,
+    which is a worse schedule than the interval it replaced. Those return None
+    and the caller keeps the interval, saying so in the log rather than silently
+    running a lopsided schedule.
+
+    Args:
+        minutes: Desired gap between runs, in minutes.
+
+    Returns:
+        A CronTrigger firing every `minutes` past the hour, or None when the
+        interval does not divide 60 evenly.
+    """
+    if minutes <= 0 or minutes > 60 or 60 % minutes:
+        return None
+    if minutes == 60:
+        # "*/60" is not a valid minute field — hourly is the top of the hour.
+        return CronTrigger(minute="0", timezone=ET)
+    return CronTrigger(minute=f"*/{minutes}", timezone=ET)
+
+# How late the running process may be for a fire and still run it, in seconds.
+# This covers in-process lateness only — an overrunning cycle, a busy pool — and
+# not a restart, since the job store is in memory and each start schedules from
+# now. Short enough that a delayed run is never so late it answers a question
+# nobody is asking any more.
+_MISFIRE_GRACE_SEC = 120
+
 # Market hours (Eastern)
 _MARKET_OPEN  = time(9, 30)
 _MARKET_CLOSE = time(16, 0)
@@ -135,6 +173,29 @@ class TradingScheduler:
 
     # ── Job registration ──────────────────────────────────────────────────────
 
+    def _every(self, minutes: int, job_id: str):
+        """
+        The trigger for a job that runs every `minutes`, clock-anchored if it can be.
+
+        Args:
+            minutes: Gap between runs, from config.
+            job_id:  Only for the log line when the clock cannot express it.
+
+        Returns:
+            A CronTrigger on the clock, or an IntervalTrigger when the interval
+            does not divide the hour — in which case the log says which job kept
+            the old behaviour and why, so nobody has to infer it from run times.
+        """
+        trigger = clock_aligned_trigger(minutes)
+        if trigger is not None:
+            return trigger
+        logger.warning(
+            f"[Scheduler] {job_id}: {minutes}min does not divide the hour, so it "
+            f"stays on an interval from process start — a restart will push its "
+            f"next run back by up to {minutes}min"
+        )
+        return IntervalTrigger(minutes=minutes, timezone=ET)
+
     def _register_jobs(self) -> None:
         cfg = self.config.schedule
 
@@ -148,24 +209,39 @@ class TradingScheduler:
             misfire_grace_time=300,
         )
 
-        # 2. Signal pipeline every N minutes (market hours only)
+        # 2. Signal pipeline every N minutes past the hour (market hours only)
         self._scheduler.add_job(
             self.job_signal_pipeline,
-            IntervalTrigger(minutes=cfg.signal_interval_min, timezone=ET),
+            self._every(cfg.signal_interval_min, "signal_pipeline"),
             id="signal_pipeline",
             name="Signal pipeline",
             max_instances=1,
-            misfire_grace_time=60,
+            # These two govern fires the RUNNING process was late for — a cycle
+            # that overran its slot, a busy thread pool. They do nothing across a
+            # restart: the job store is in memory, so each start registers the
+            # jobs afresh and computes the next fire from now. A run due while
+            # the process was down is skipped, not made up, which is what should
+            # happen here: the pipeline would only recompute from current prices
+            # anyway, so a "catch-up" cycle is just an extra cycle at an
+            # arbitrary minute, which is the drift this change removes.
+            coalesce=True,
+            misfire_grace_time=_MISFIRE_GRACE_SEC,
         )
 
-        # 2b. Position check (trailing stops + take profits) every N minutes
+        # 2b. Position check (trailing stops + take profits), on the clock
         self._scheduler.add_job(
             self.job_position_check,
-            IntervalTrigger(minutes=cfg.position_check_interval_min, timezone=ET),
+            self._every(cfg.position_check_interval_min, "position_check"),
             id="position_check",
             name="Position check (stops + take-profits)",
             max_instances=1,
-            misfire_grace_time=30,
+            # As above: in-process lateness is tolerated and collapsed, a fire
+            # lost to downtime is not made up. The exposure is the gap between
+            # the process coming back and the next slot — at most
+            # position_check_interval_min, and the same gap the interval trigger
+            # had, so nothing is worse here.
+            coalesce=True,
+            misfire_grace_time=_MISFIRE_GRACE_SEC,
         )
 
         # 3. Weekly drift check — Sunday at drift_check_hour ET
@@ -208,14 +284,15 @@ class TradingScheduler:
                 misfire_grace_time=300,
             )
 
-            # Intraday scan: every N minutes (market hours guard inside job)
+            # Intraday scan: on the clock (market hours guard inside job)
             self._scheduler.add_job(
                 self.job_discovery_scan,
-                IntervalTrigger(minutes=scan_interval, timezone=ET),
+                self._every(scan_interval, "discovery_intraday"),
                 id="discovery_intraday",
                 name="Intraday discovery scan",
                 max_instances=1,
-                misfire_grace_time=60,
+                coalesce=True,
+                misfire_grace_time=_MISFIRE_GRACE_SEC,
             )
 
         logger.info(f"[Scheduler] Registered jobs: {self.get_jobs()}")
