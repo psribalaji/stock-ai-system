@@ -928,3 +928,159 @@ class TestTheScheduleIsOnTheClock:
         for job_id in ("data_sync", "drift_check", "recalibrate"):
             job = scheduler._scheduler.get_job(job_id)
             assert isinstance(job.trigger, CronTrigger)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# The discovery scan's alert — it runs every 30 minutes, so it only speaks up
+# when a stock is newly on the watchlist, and then it names the stock.
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestTheDiscoveryScanOnlyAlertsOnSomethingNew:
+
+    def _run_scan(self, scheduler, monkeypatch, outcome: dict, passed_tickers: list[str]):
+        """
+        Run job_discovery_scan with the scanners stubbed out.
+
+        Args:
+            scheduler: The scheduler fixture.
+            monkeypatch: pytest monkeypatch.
+            outcome: What UniverseManager.add_candidates should report.
+            passed_tickers: Tickers that passed screening.
+
+        Returns:
+            (sent, manager): the (message, level) pairs passed to notify(), and
+            the UniverseManager stub, so a caller can check how it was called.
+        """
+        from unittest.mock import MagicMock
+        import src.notifications as notifications
+        import src.discovery.trend_scanner as trend_scanner
+        import src.discovery.stock_screener as stock_screener
+        import src.discovery.universe_manager as universe_manager
+        import src.ingestion.market_data_service as mds_mod
+        import src.scheduler.scheduler as sched_mod
+
+        sent: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            notifications, "notify",
+            lambda message, level="info", ticker="", data=None: sent.append((message, level)),
+        )
+
+        # Always inside the scan's window, whatever day the suite runs on.
+        monkeypatch.setattr(sched_mod, "_is_weekend", lambda: False)
+        monkeypatch.setattr(sched_mod, "_is_market_hours", lambda: True)
+
+        screened = []
+        for ticker in passed_tickers:
+            st = MagicMock()
+            st.ticker = ticker
+            st.passed = True
+            screened.append(st)
+
+        scanner = MagicMock()
+        scanner.scan.return_value = ["one"] * 20       # 20 trending
+        screener = MagicMock()
+        screener.screen.return_value = screened
+
+        manager = MagicMock()
+        manager.add_candidates.return_value = len(outcome)
+        manager.last_outcome = outcome
+
+        monkeypatch.setattr(trend_scanner, "TrendScanner", lambda *a, **k: scanner)
+        monkeypatch.setattr(stock_screener, "StockScreener", lambda *a, **k: screener)
+        monkeypatch.setattr(universe_manager, "UniverseManager", lambda *a, **k: manager)
+
+        # The job fetches a year of bars for any added ticker it has no history
+        # for. Left alone this test calls Polygon for real and builds a
+        # live-mode broker client. The job swallows exceptions, so the stub has
+        # to be inert rather than raising: it returns no bars and records that
+        # it was asked.
+        self.fetched = mds = MagicMock()
+        mds.polygon.fetch_daily_bars.return_value = pd.DataFrame()
+        monkeypatch.setattr(mds_mod, "MarketDataService", lambda *a, **k: mds)
+
+        scheduler.job_discovery_scan()
+        return sent, manager
+
+    def test_a_scan_that_added_nothing_stays_silent(self, scheduler, monkeypatch):
+        """
+        This is the message the owner called misleading: it arrived every 30
+        minutes saying "20 trending, 3 passed, 0 new" and nothing had happened.
+        """
+        from src.discovery.universe_manager import OUTCOME_REFRESHED
+
+        sent, _ = self._run_scan(
+            scheduler, monkeypatch,
+            outcome={"AAAA": OUTCOME_REFRESHED},
+            passed_tickers=["AAAA"],
+        )
+
+        assert sent == []
+
+    def test_a_scan_that_added_a_stock_names_it(self, scheduler, monkeypatch):
+        from src.discovery.universe_manager import OUTCOME_AUTO_APPROVED
+
+        sent, _ = self._run_scan(
+            scheduler, monkeypatch,
+            outcome={"AAAA": OUTCOME_AUTO_APPROVED},
+            passed_tickers=["AAAA"],
+        )
+
+        assert len(sent) == 1
+        message, level = sent[0]
+        assert "AAAA" in message
+        assert level == "discovery"
+
+    def test_the_alert_says_nothing_was_bought(self, scheduler, monkeypatch):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        sent, _ = self._run_scan(
+            scheduler, monkeypatch,
+            outcome={"AAAA": OUTCOME_ADDED},
+            passed_tickers=["AAAA"],
+        )
+
+        assert "bought or sold" in sent[0][0]
+
+    def test_one_alert_covers_several_stocks(self, scheduler, monkeypatch):
+        """Not one message per ticker, which is what the old code sent."""
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        sent, _ = self._run_scan(
+            scheduler, monkeypatch,
+            outcome={t: OUTCOME_ADDED for t in ("AAAA", "BBBB", "CCCC")},
+            passed_tickers=["AAAA", "BBBB", "CCCC"],
+        )
+
+        assert len(sent) == 1
+        for ticker in ("AAAA", "BBBB", "CCCC"):
+            assert ticker in sent[0][0]
+
+    def test_the_old_count_only_message_is_gone(self, scheduler, monkeypatch):
+        """
+        The exact shape of the complaint: "20 trending, 3 passed, 0 new" with no
+        ticker in it must not be sendable any more.
+        """
+        from src.discovery.universe_manager import OUTCOME_HELD_BACK
+
+        sent, _ = self._run_scan(
+            scheduler, monkeypatch,
+            outcome={t: OUTCOME_HELD_BACK for t in ("AAAA", "BBBB", "CCCC")},
+            passed_tickers=["AAAA", "BBBB", "CCCC"],
+        )
+
+        assert sent == []
+
+    def test_the_scan_asks_add_candidates_not_to_double_alert(self, scheduler, monkeypatch):
+        """
+        add_candidates sends its own per-ticker notifications; with the grouped
+        alert they would announce the same event twice.
+        """
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        _, manager = self._run_scan(
+            scheduler, monkeypatch,
+            outcome={"AAAA": OUTCOME_ADDED},
+            passed_tickers=["AAAA"],
+        )
+
+        assert manager.add_candidates.call_args.kwargs["per_ticker_alerts"] is False

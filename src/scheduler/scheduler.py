@@ -786,13 +786,22 @@ class TradingScheduler:
             config_tickers = set(self.config.assets.all_tradeable)
             truly_new = [s for s in passed if s.ticker not in config_tickers]
 
-            added = manager.add_candidates(truly_new)
+            # per_ticker_alerts=False: the grouped alert below says the same
+            # thing once, in plain words, for every ticker at a time.
+            added = manager.add_candidates(truly_new, per_ticker_alerts=False)
             manager.expire_old(days=14)
 
-            logger.info(
-                f"[Discovery] Scan complete: {len(candidates)} trending, "
-                f"{len(passed)} passed screening, {added} new candidates added"
+            # `added` counts a re-trending candidate that was only refreshed as
+            # well, so it cannot say WHICH stocks are newly on the watchlist.
+            # last_outcome can, and the report turns it into words.
+            from src.discovery.scan_report import build_scan_report
+            report = build_scan_report(
+                trending=len(candidates),
+                passed=[s.ticker for s in passed],
+                outcome=manager.last_outcome,
+                in_universe=[s.ticker for s in passed if s.ticker in config_tickers],
             )
+            logger.info(report.log_line)
 
             # Immediately fetch OHLCV for newly approved tickers so they can
             # trade in the next signal cycle without waiting until 5am data sync.
@@ -821,21 +830,16 @@ class TradingScheduler:
                 except Exception as exc:
                     logger.warning(f"[Discovery] Post-approval data fetch failed: {exc}")
 
-            from src.notifications import notify
-            if added > 0:
-                for s in truly_new[:5]:
-                    notify(
-                        f"{s.ticker} discovered — {s.trending_data.mention_spike:.1f}x spike, "
-                        f"sentiment {s.trending_data.avg_sentiment:+.2f}",
-                        level="discovery", ticker=s.ticker,
-                    )
-                if added > 5:
-                    notify(f"...and {added - 5} more new candidates", level="discovery")
-            else:
+            # Alert only when a stock is newly on the watchlist. A scan that
+            # changed nothing is a log line: this job runs every 30 minutes, so
+            # alerting either way sent ~19 "nothing happened" messages a day,
+            # which is how a channel stops being read.
+            if report.alert:
+                from src.notifications import notify
                 notify(
-                    f"Discovery scan — {len(candidates)} trending, "
-                    f"{len(passed)} passed, {added} new",
-                    level="info",
+                    report.alert,
+                    level=report.alert_level,
+                    ticker=report.newly_watched[0] if len(report.newly_watched) == 1 else "",
                 )
 
             if self.on_discovery:

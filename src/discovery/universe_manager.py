@@ -22,6 +22,20 @@ STATUS_APPROVED  = "APPROVED"
 STATUS_IGNORED   = "IGNORED"
 STATUS_EXPIRED   = "EXPIRED"
 
+# What add_candidates() did with a ticker, recorded per ticker in
+# UniverseManager.last_outcome. Only the first three put a ticker on the
+# watchlist that was not already there.
+OUTCOME_ADDED            = "added"             # new row, waiting for approval
+OUTCOME_AUTO_APPROVED    = "auto_approved"     # new row, approved on the spot
+OUTCOME_PROMOTED         = "promoted"          # was a candidate, now approved
+OUTCOME_REFRESHED        = "refreshed"         # already a candidate, figures updated
+OUTCOME_HELD_BACK        = "held_back"         # found only by a shadowed source
+OUTCOME_ALREADY_APPROVED = "already_approved"  # already trading
+OUTCOME_IGNORED          = "ignored"           # a human said no to it
+
+# The outcomes that mean "this ticker is newly on the watchlist".
+OUTCOMES_NEW = (OUTCOME_ADDED, OUTCOME_AUTO_APPROVED, OUTCOME_PROMOTED)
+
 # Schema columns
 _SCHEMA_COLS = [
     "ticker", "company_name", "sector", "status",
@@ -84,6 +98,12 @@ class UniverseManager:
             if shadow_sources is not None
             else (getattr(self.config.discovery, "shadow_sources", []) or [])
         )
+        # What the most recent add_candidates() call did with each ticker it was
+        # given: ticker -> one of OUTCOME_*. add_candidates returns only a count,
+        # and that count mixes genuinely new rows with refreshed ones, so a
+        # caller that wants to say WHICH tickers were added — the scan alert —
+        # reads this instead of guessing from the number.
+        self.last_outcome: dict[str, str] = {}
 
     # ── Shadow run ────────────────────────────────────────────────────────────
 
@@ -151,21 +171,32 @@ class UniverseManager:
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def add_candidates(self, screened: list[ScreenedTicker]) -> int:
+    def add_candidates(
+        self,
+        screened: list[ScreenedTicker],
+        per_ticker_alerts: bool = True,
+    ) -> int:
         """
         Add passed screened tickers to the watchlist as CANDIDATE status.
         Skips if ticker already present with a non-EXPIRED status.
 
         Args:
             screened: List of ScreenedTicker from StockScreener.
+            per_ticker_alerts: Send one notification per ticker added or
+                promoted. Pass False when the caller sends its own summary of
+                the whole scan, or the same event is announced twice.
 
         Returns:
-            Count of new tickers added.
+            Count of new tickers added. Note this counts a re-trending candidate
+            that was only refreshed as well, so it is a "surfaced" count rather
+            than a count of new rows — read self.last_outcome for what actually
+            happened to each ticker.
         """
         df = self._load()
         now = datetime.now(timezone.utc)
         added = 0
         changed: set[str] = set()
+        self.last_outcome = {}
 
         # Shadow run: record what every source picked, then drop the candidates
         # that only a shadowed source found. Recording happens before the
@@ -189,6 +220,7 @@ class UniverseManager:
                     f"[UniverseManager] {st.ticker} held back — found only by shadowed "
                     f"source(s) {','.join(st.trending_data.sources)}; recorded, not traded"
                 )
+                self.last_outcome[st.ticker] = OUTCOME_HELD_BACK
                 continue
 
             if not df.empty:
@@ -199,11 +231,13 @@ class UniverseManager:
                     if existing_status in (STATUS_APPROVED,):
                         # Already in the trading pipeline — don't touch it
                         logger.debug(f"[UniverseManager] {st.ticker} already APPROVED — skipping")
+                        self.last_outcome[st.ticker] = OUTCOME_ALREADY_APPROVED
                         continue
 
                     if existing_status == STATUS_IGNORED:
                         # User explicitly ignored — respect that decision
                         logger.debug(f"[UniverseManager] {st.ticker} IGNORED by user — skipping")
+                        self.last_outcome[st.ticker] = OUTCOME_IGNORED
                         continue
 
                     if existing_status == STATUS_CANDIDATE:
@@ -226,18 +260,21 @@ class UniverseManager:
                                 f"(score={score:.2f} now reaches cutoff "
                                 f"{self._auto_approve_min_score:.2f})"
                             )
-                            try:
-                                from src.notifications import notify
-                                notify(f"{st.ticker} auto-approved on re-scan "
-                                       f"(score {score:.1f} reached the cutoff)",
-                                       level="approval", ticker=st.ticker)
-                            except Exception:
-                                pass
+                            if per_ticker_alerts:
+                                try:
+                                    from src.notifications import notify
+                                    notify(f"{st.ticker} auto-approved on re-scan "
+                                           f"(score {score:.1f} reached the cutoff)",
+                                           level="approval", ticker=st.ticker)
+                                except Exception:
+                                    pass
+                            self.last_outcome[st.ticker] = OUTCOME_PROMOTED
                         else:
                             logger.debug(
                                 f"[UniverseManager] {st.ticker} refreshed as CANDIDATE "
                                 f"(spike={st.trending_data.mention_spike:.1f}x, score={score:.2f})"
                             )
+                            self.last_outcome[st.ticker] = OUTCOME_REFRESHED
                         added += 1  # count as "surfaced" for the scan summary
                         changed.add(st.ticker)
                         continue
@@ -267,10 +304,16 @@ class UniverseManager:
             df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
             added += 1
             changed.add(st.ticker)
+            self.last_outcome[st.ticker] = (
+                OUTCOME_AUTO_APPROVED if auto else OUTCOME_ADDED
+            )
             status_label = "auto-approved" if auto else "candidate"
             logger.info(f"[UniverseManager] Added {status_label}: {st.ticker} "
                         f"(spike={st.trending_data.mention_spike:.1f}x, "
                         f"score={score:.2f}, cutoff={self._auto_approve_min_score:.2f})")
+
+            if not per_ticker_alerts:
+                continue
 
             try:
                 from src.notifications import notify

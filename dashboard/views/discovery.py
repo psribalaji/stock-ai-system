@@ -502,7 +502,18 @@ def render_discovery_page() -> None:
                 candidates = scanner.scan()
                 screened   = screener.screen(candidates)
                 passed     = [s for s in screened if s.passed]
-                added      = manager2.add_candidates(passed)
+                manager2.add_candidates(passed)
+
+            # Name the stocks and the reason each one was or was not added.
+            # "3 passed, 0 new" on its own says nothing about which stocks, or
+            # whether anything was bought — a scan never buys.
+            from src.discovery.scan_report import build_scan_report
+            report = build_scan_report(
+                trending=len(candidates),
+                passed=[s.ticker for s in passed],
+                outcome=manager2.last_outcome,
+                in_universe=[],
+            )
 
             # ── Per-source breakdown ───────────────────────────────
             st.markdown("**Scan Results:**")
@@ -512,9 +523,11 @@ def render_discovery_page() -> None:
             c2.metric("Reddit mentions",  len(reddit_results),
                       help="Tickers trending on WSB / investing / stocks subreddits")
             c3.metric("Passed screening", len(passed),
-                      help="Met all 4 criteria: market cap, volume, price, Alpaca-tradeable")
-            c4.metric("New candidates",   added,
-                      help="Not already in watchlist — added for your review")
+                      help="Big enough, liquid enough, priced in range and tradeable at "
+                           "the broker. Passing is not a buy signal.")
+            c4.metric("Newly on watchlist", len(report.newly_watched),
+                      help="Stocks this scan put on the watchlist. They are only being "
+                           "watched — no shares were bought.")
 
             if len(news_results) == 0:
                 st.warning("News scan: 0 results — Finnhub returned no articles with ticker spikes "
@@ -529,12 +542,18 @@ def render_discovery_page() -> None:
                 for s in failed[:10]:
                     st.caption(f"❌ **{s.ticker}**: {', '.join(s.fail_reasons)}")
 
-            if added > 0:
-                st.success(f"{added} new candidate(s) added — see Trending Now above.")
-            elif len(passed) > 0:
-                st.info("Candidates found but already in watchlist — no duplicates added.")
+            if report.newly_watched:
+                # Two spaces before the newline, or markdown runs the lines
+                # together into one paragraph.
+                st.success(report.alert.replace("\n", "  \n"))
+            elif passed:
+                st.info(
+                    "Nothing new to add. Every stock that passed screening is already "
+                    "accounted for:\n\n" + report.not_added_lines()
+                )
             else:
-                st.info("No new candidates this scan.")
+                st.info("No stock passed screening this scan, so nothing was added.")
+            st.caption("A scan only picks stocks to watch. It never buys or sells.")
 
         except Exception as e:
             st.error(f"Scan failed: {e}")

@@ -1966,3 +1966,344 @@ class TestRecentIpoScan:
         assert "ipo" in d.shadow_sources
         assert d.source_weights["ipo"] < d.source_weights["earnings"]
         assert d.source_weights["ipo"] > d.source_weights["news"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The scan alert says what happened, in words
+#
+# "Discovery scan — 20 trending, 3 passed, 0 new" named no stock, did not say
+# what passing meant, and did not say whether a trade had happened. It also
+# arrived every 30 minutes. These cover both halves of the fix: the per-ticker
+# outcome add_candidates now records, and the words built from it.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestEveryTickerGetsAnOutcome:
+    """
+    add_candidates returns a count that mixes new rows with refreshed ones, so
+    last_outcome is the only way a caller can name what it actually added.
+    """
+
+    def test_a_new_candidate_is_recorded_as_added(self, tmp_path: Path):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        manager = _manager(tmp_path, auto_approve=False)
+        manager.add_candidates([_make_screened("AAAA", passed=True)])
+
+        assert manager.last_outcome == {"AAAA": OUTCOME_ADDED}
+
+    def test_an_auto_approved_candidate_is_recorded_separately(self, tmp_path: Path):
+        from src.discovery.universe_manager import OUTCOME_AUTO_APPROVED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("BBBB", passed=True, discovery_score=9.0)])
+
+        assert manager.last_outcome == {"BBBB": OUTCOME_AUTO_APPROVED}
+
+    def test_a_refreshed_candidate_is_not_called_added(self, tmp_path: Path):
+        """
+        The bug behind the misleading count: a re-trending candidate bumps
+        `added` even though nothing new reached the watchlist.
+        """
+        from src.discovery.universe_manager import OUTCOME_ADDED, OUTCOME_REFRESHED
+
+        manager = _manager(tmp_path, auto_approve=False)
+        manager.add_candidates([_make_screened("CCCC", passed=True)])
+        assert manager.last_outcome == {"CCCC": OUTCOME_ADDED}
+
+        added = manager.add_candidates([_make_screened("CCCC", passed=True, mention_spike=9.0)])
+
+        assert added == 1, "the count still says 1 — that is what made it misleading"
+        assert manager.last_outcome == {"CCCC": OUTCOME_REFRESHED}
+
+    def test_a_promoted_candidate_is_recorded_as_promoted(self, tmp_path: Path):
+        from src.discovery.universe_manager import OUTCOME_PROMOTED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("DDDD", passed=True, discovery_score=3.0)])
+        manager.add_candidates([_make_screened("DDDD", passed=True, discovery_score=9.0)])
+
+        assert manager.last_outcome == {"DDDD": OUTCOME_PROMOTED}
+
+    def test_an_already_approved_ticker_is_recorded_not_silent(self, tmp_path: Path):
+        from src.discovery.universe_manager import OUTCOME_ALREADY_APPROVED
+
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("EEEE", passed=True, discovery_score=9.0)])
+        manager.add_candidates([_make_screened("EEEE", passed=True, discovery_score=9.0)])
+
+        assert manager.last_outcome == {"EEEE": OUTCOME_ALREADY_APPROVED}
+
+    def test_an_ignored_ticker_is_recorded(self, tmp_path: Path):
+        from src.discovery.universe_manager import OUTCOME_IGNORED
+
+        manager = _manager(tmp_path, auto_approve=False)
+        manager.add_candidates([_make_screened("FFFF", passed=True)])
+        manager.ignore("FFFF")
+
+        manager.add_candidates([_make_screened("FFFF", passed=True)])
+
+        assert manager.last_outcome == {"FFFF": OUTCOME_IGNORED}
+
+    def test_a_shadow_held_ticker_is_recorded_as_held_back(self, tmp_path: Path):
+        from src.discovery.universe_manager import OUTCOME_HELD_BACK
+
+        manager = _manager(tmp_path, shadow_sources=["strength"])
+        manager.add_candidates(
+            [_make_screened("GGGG", passed=True, sources=["strength"], discovery_score=9.0)]
+        )
+
+        assert manager.last_outcome == {"GGGG": OUTCOME_HELD_BACK}
+
+    def test_a_ticker_that_failed_screening_gets_no_outcome(self, tmp_path: Path):
+        manager = _manager(tmp_path, auto_approve=False)
+        manager.add_candidates([_make_screened("HHHH", passed=False)])
+
+        assert manager.last_outcome == {}
+
+    def test_the_outcome_is_only_about_the_latest_scan(self, tmp_path: Path):
+        """A stale ticker from the previous scan must not reappear in the alert."""
+        manager = _manager(tmp_path, auto_approve=False)
+        manager.add_candidates([_make_screened("IIII", passed=True)])
+
+        manager.add_candidates([_make_screened("JJJJ", passed=True)])
+
+        assert "IIII" not in manager.last_outcome
+        assert set(manager.last_outcome) == {"JJJJ"}
+
+
+class TestPerTickerAlertsCanBeTurnedOff:
+    """
+    The scheduler sends one grouped alert, so the per-ticker ones from
+    add_candidates would say the same thing a second time.
+    """
+
+    def _sent(self, monkeypatch) -> list[str]:
+        sent: list[str] = []
+        import src.notifications as notifications
+        monkeypatch.setattr(
+            notifications, "notify",
+            lambda message, level="info", ticker="", data=None: sent.append(message),
+        )
+        return sent
+
+    def test_alerts_are_sent_by_default(self, tmp_path: Path, monkeypatch):
+        sent = self._sent(monkeypatch)
+        manager = _manager(tmp_path)
+        manager.add_candidates([_make_screened("KKKK", passed=True, discovery_score=9.0)])
+
+        assert any("KKKK" in m for m in sent)
+
+    def test_no_alert_when_the_caller_sends_its_own(self, tmp_path: Path, monkeypatch):
+        sent = self._sent(monkeypatch)
+        manager = _manager(tmp_path)
+        manager.add_candidates(
+            [_make_screened("LLLL", passed=True, discovery_score=9.0)],
+            per_ticker_alerts=False,
+        )
+
+        assert sent == []
+
+    def test_turning_alerts_off_still_adds_the_ticker(self, tmp_path: Path, monkeypatch):
+        from src.discovery.universe_manager import OUTCOME_AUTO_APPROVED, STATUS_APPROVED
+
+        self._sent(monkeypatch)
+        manager = _manager(tmp_path)
+        added = manager.add_candidates(
+            [_make_screened("MMMM", passed=True, discovery_score=9.0)],
+            per_ticker_alerts=False,
+        )
+
+        assert added == 1
+        assert manager.last_outcome == {"MMMM": OUTCOME_AUTO_APPROVED}
+        assert _status_of(manager, "MMMM") == STATUS_APPROVED
+
+    def test_promotion_alert_is_suppressed_too(self, tmp_path: Path, monkeypatch):
+        sent = self._sent(monkeypatch)
+        manager = _manager(tmp_path)
+        manager.add_candidates(
+            [_make_screened("NNNN", passed=True, discovery_score=3.0)],
+            per_ticker_alerts=False,
+        )
+        manager.add_candidates(
+            [_make_screened("NNNN", passed=True, discovery_score=9.0)],
+            per_ticker_alerts=False,
+        )
+
+        assert sent == []
+
+
+class TestTheScanReportSaysWhatHappened:
+
+    def _report(self, **kwargs):
+        from src.discovery.scan_report import build_scan_report
+        kwargs.setdefault("trending", 20)
+        kwargs.setdefault("passed", [])
+        kwargs.setdefault("outcome", {})
+        kwargs.setdefault("in_universe", [])
+        return build_scan_report(**kwargs)
+
+    def test_a_scan_that_changed_nothing_sends_no_alert(self):
+        """
+        The job runs every 30 minutes. Alerting either way sent roughly 19
+        messages a day saying nothing had happened.
+        """
+        from src.discovery.universe_manager import OUTCOME_REFRESHED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_REFRESHED})
+
+        assert report.alert is None
+        assert report.newly_watched == []
+
+    def test_an_empty_scan_sends_no_alert(self):
+        assert self._report(trending=20, passed=[]).alert is None
+
+    def test_the_alert_names_the_stocks(self):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(
+            passed=["AAAA", "BBBB"],
+            outcome={"AAAA": OUTCOME_ADDED, "BBBB": OUTCOME_ADDED},
+        )
+
+        assert report.alert is not None
+        assert "AAAA" in report.alert and "BBBB" in report.alert
+        assert report.newly_watched == ["AAAA", "BBBB"]
+
+    def test_the_alert_says_no_trade_happened(self):
+        """The user's actual question was 'Did the trade happen'."""
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_ADDED})
+
+        assert "bought or sold" in report.alert
+
+    def test_a_waiting_candidate_is_not_described_as_tradeable(self):
+        """
+        An added CANDIDATE produces no signals until a human approves it, so the
+        alert must not imply it is live.
+        """
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_ADDED})
+
+        assert "Waiting for you" in report.alert
+        assert "approve" in report.alert
+        assert "Approved:" not in report.alert
+
+    def test_an_approved_stock_is_described_as_able_to_signal(self):
+        from src.discovery.universe_manager import OUTCOME_AUTO_APPROVED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_AUTO_APPROVED})
+
+        assert "Approved: AAAA" in report.alert
+        assert "signals" in report.alert
+        assert "Waiting for you" not in report.alert
+
+    def test_approved_and_waiting_are_kept_apart(self):
+        from src.discovery.universe_manager import OUTCOME_ADDED, OUTCOME_AUTO_APPROVED
+
+        report = self._report(
+            passed=["AAAA", "BBBB"],
+            outcome={"AAAA": OUTCOME_AUTO_APPROVED, "BBBB": OUTCOME_ADDED},
+        )
+
+        assert "Approved: AAAA" in report.alert
+        assert "Waiting for you: BBBB" in report.alert
+
+    def test_a_promoted_stock_counts_as_newly_watched(self):
+        from src.discovery.universe_manager import OUTCOME_PROMOTED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_PROMOTED})
+
+        assert report.newly_watched == ["AAAA"]
+        assert "Approved: AAAA" in report.alert
+
+    def test_the_log_line_names_every_passed_ticker(self):
+        from src.discovery.universe_manager import (
+            OUTCOME_ADDED, OUTCOME_ALREADY_APPROVED, OUTCOME_HELD_BACK,
+        )
+
+        report = self._report(
+            trending=20,
+            passed=["AAAA", "BBBB", "CCCC", "DDDD"],
+            outcome={
+                "AAAA": OUTCOME_ADDED,
+                "BBBB": OUTCOME_HELD_BACK,
+                "CCCC": OUTCOME_ALREADY_APPROVED,
+            },
+            in_universe=["DDDD"],
+        )
+
+        for ticker in ("AAAA", "BBBB", "CCCC", "DDDD"):
+            assert ticker in report.log_line
+
+    def test_the_log_line_gives_a_reason_for_each_ticker_not_added(self):
+        from src.discovery.universe_manager import OUTCOME_HELD_BACK
+
+        report = self._report(
+            passed=["AAAA", "BBBB"],
+            outcome={"AAAA": OUTCOME_HELD_BACK},
+            in_universe=["BBBB"],
+        )
+
+        assert "trialled" in report.log_line          # the shadowed source
+        assert "config universe" in report.log_line   # already tradeable
+
+    def test_an_unknown_outcome_still_appears_with_a_reason(self):
+        """A new outcome must not make a ticker vanish from the log."""
+        report = self._report(passed=["AAAA"], outcome={"AAAA": "some_new_outcome"})
+
+        assert "AAAA" in report.log_line
+        assert "no reason recorded" in report.log_line
+
+    def test_not_added_groups_tickers_by_reason(self):
+        from src.discovery.universe_manager import OUTCOME_HELD_BACK
+
+        report = self._report(
+            passed=["AAAA", "BBBB", "CCCC"],
+            outcome={"AAAA": OUTCOME_HELD_BACK, "BBBB": OUTCOME_HELD_BACK},
+            in_universe=["CCCC"],
+        )
+
+        grouped = {reason: tickers for reason, tickers in report.not_added.items()}
+        assert ["AAAA", "BBBB"] in grouped.values()
+        assert ["CCCC"] in grouped.values()
+
+    def test_not_added_lines_render_for_the_dashboard(self):
+        from src.discovery.universe_manager import OUTCOME_ALREADY_APPROVED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_ALREADY_APPROVED})
+
+        assert report.not_added_lines().startswith("- **AAAA**")
+
+    def test_a_newly_added_ticker_is_not_listed_as_not_added(self):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_ADDED})
+
+        assert report.not_added == {}
+
+    def test_one_stock_reads_as_one_stock(self):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_ADDED})
+
+        assert "1 new stock on the watchlist" in report.alert
+
+    def test_several_stocks_read_as_several(self):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(
+            passed=["AAAA", "BBBB"],
+            outcome={"AAAA": OUTCOME_ADDED, "BBBB": OUTCOME_ADDED},
+        )
+
+        assert "2 new stocks on the watchlist" in report.alert
+
+    def test_the_alert_carries_no_jargon_from_the_old_wording(self):
+        from src.discovery.universe_manager import OUTCOME_ADDED
+
+        report = self._report(passed=["AAAA"], outcome={"AAAA": OUTCOME_ADDED})
+
+        for jargon in ("spike", "sentiment", "passed", "trending", "cutoff"):
+            assert jargon not in report.alert.lower(), f"{jargon!r} is not plain words"
