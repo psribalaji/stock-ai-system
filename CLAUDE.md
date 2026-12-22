@@ -545,6 +545,19 @@ Key rules:
 - All existing RiskManager rules apply to dynamically approved tickers
 - Reddit scanning degrades gracefully if PRAW not installed (logs warning, returns [])
 - Never modify config.yaml automatically — approved tickers stored in data/discovery/watchlist.parquet
+- A scan speaks up only when a stock is newly on the watchlist, and then it
+  names it. `add_candidates` returns a count that bumps for a re-trending
+  candidate it merely refreshed, so the count cannot say what was added;
+  `UniverseManager.last_outcome` records an `OUTCOME_*` per ticker and
+  `src/discovery/scan_report.py` turns that into the words — the log line names
+  every ticker that passed screening and why each was or was not added, the
+  alert names only the new ones. The alert distinguishes approved (can produce
+  signals) from waiting (does nothing until a human approves it), and says no
+  shares were bought, because the old `20 trending, 3 passed, 0 new` named no
+  stock and read as though a trade might have happened. The scan runs every 30
+  minutes, so an alert either way is ~19 a day that say nothing. The scheduler
+  passes `per_ticker_alerts=False` since its grouped alert covers the same
+  event; the dashboard's Run Scan Now keeps the per-ticker ones.
 - Ticker blocklist for Reddit parsing (common English words that look like tickers):
   IT, AT, BE, DO, GO, IF, IN, IS, ME, MY, NO, OF, ON, OR, SO, TO, UP, US, WE,
   ARE, FOR, THE, CAN, BIG, ALL, NEW, NOW, WHO, HOW, WHY, GET, SET, GOOD, REAL,
