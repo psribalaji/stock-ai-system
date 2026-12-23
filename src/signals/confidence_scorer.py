@@ -7,7 +7,8 @@ Confidence is computed STATISTICALLY — NOT by an LLM. Formula:
     volume_mult       = 1.05 if high_volume else 0.98
     final_confidence  = clamp(base * regime_mult * volume_mult, 0.0, 1.0)
 
-Signals below config.risk.min_confidence (0.60) are blocked here.
+Signals below config.effective_risk.min_confidence are blocked here, as are
+signals whose pattern is listed in signals.disabled_patterns.
 """
 from __future__ import annotations
 
@@ -168,7 +169,12 @@ class ConfidenceScorer:
         final = min(1.0, max(0.0, base * regime_mult * vol_mult * sentiment_mult))
 
         # 6. Block check
-        min_conf = self.config.risk.min_confidence
+        # effective_risk, not risk: in live mode the bot trades on live_risk, and
+        # RiskManager.validate() already blocks below effective_risk.min_confidence.
+        # Gating here on the paper floor let a 0.60-0.62 signal through the scorer
+        # only to be stopped one step later, which put the block under the wrong
+        # reason and made this log line disagree with the floor in force.
+        min_conf = self.config.effective_risk.min_confidence
         blocked = final < min_conf
         block_reason = (
             f"Confidence {final:.3f} below minimum {min_conf}" if blocked else ""
@@ -178,9 +184,13 @@ class ConfidenceScorer:
             block_reason = f"Pattern '{signal.pattern}' is disabled in config"
 
         if blocked:
+            # The reason matters: a disabled pattern is blocked whatever it
+            # scored, and this line used to report every such block as
+            # "confidence=0.669 < 0.6", which is not true and is not even
+            # arithmetically possible. Anything reading the log — including the
+            # near-miss recorder — believed it.
             logger.debug(
-                f"[ConfidenceScorer] {ticker}/{signal.strategy} blocked: "
-                f"confidence={final:.3f} < {min_conf}"
+                f"[ConfidenceScorer] {ticker}/{signal.strategy} blocked: {block_reason}"
             )
         else:
             logger.info(

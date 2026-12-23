@@ -790,3 +790,238 @@ class TestBarsWithATimeOfDay:
 
         assert pick.simulated_outcome == "open"
         assert pick.stop_hit_day is None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# The page must survive a config that predates its own section
+#
+# Streamlit Cloud serves new dashboard files against the src modules the
+# container already holds, and a module it has never loaded is read from disk
+# regardless — so "new page, old src.config" is a real state. In it
+# get_config() returns an AppConfig with no `analysis` attribute, and the page
+# took the whole app down with
+#     AttributeError: 'AppConfig' object has no attribute 'analysis'
+# The smoke suite cannot catch this: it renders against the current config,
+# where the section always exists.
+# ══════════════════════════════════════════════════════════════════════════════
+
+class _ConfigWithoutAnalysis:
+    """An AppConfig as it was before the analysis section shipped."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        if name == "analysis":
+            raise AttributeError("'AppConfig' object has no attribute 'analysis'")
+        return getattr(self._inner, name)
+
+
+@pytest.fixture
+def config_without_analysis(monkeypatch):
+    """
+    Make get_config() return a config with no analysis section.
+
+    Each module does `from src.config import get_config` at import, so it holds
+    its OWN reference to the function and patching src.config alone reaches
+    none of them. Every module under test here is patched by name — which is
+    also the shape of the production bug: the modules a container already
+    holds keep whatever they imported.
+    """
+    import importlib
+    import src.config as srccfg
+
+    stale = _ConfigWithoutAnalysis(srccfg.get_config())
+    fake = lambda *a, **k: stale                                  # noqa: E731
+
+    monkeypatch.setattr(srccfg, "get_config", fake)
+    for name in (
+        "src.monitoring.near_miss_log",
+        "src.scheduler.scheduler",
+        "src.execution.decision_engine",
+    ):
+        monkeypatch.setattr(importlib.import_module(name), "get_config", fake)
+    return stale
+
+
+class TestAnOlderConfigDoesNotTakeThePageDown:
+
+    def test_the_page_helper_falls_back_to_the_default_benchmark(self, config_without_analysis):
+        from dashboard.views.missed_trades import _analysis_config
+
+        assert _analysis_config() is None
+        assert getattr(_analysis_config(), "benchmark", "SPY") == "SPY"
+
+    def test_the_near_miss_log_still_constructs(self, config_without_analysis, tmp_path: Path):
+        """
+        Reading the log must not depend on the section: the enabled flag only
+        gates writes, and the dashboard only ever reads.
+        """
+        from src.monitoring.near_miss_log import NearMissLog
+
+        log = NearMissLog(base_path=str(tmp_path), sync_to_s3=False)
+        assert log.enabled is False
+        assert log.load_all().empty
+
+    def test_reading_a_recorded_log_still_works(self, tmp_path: Path, config_without_analysis):
+        from src.monitoring.near_miss_log import NearMissLog
+
+        NearMissLog(base_path=str(tmp_path), sync_to_s3=False, enabled=True).record(
+            "AAAA", "regime_downtrend", direction="BUY", price_at_pick=10.0
+        )
+        assert len(NearMissLog(base_path=str(tmp_path), sync_to_s3=False).load_all()) == 1
+
+    def test_the_weekly_review_says_so_instead_of_crashing(self, config_without_analysis):
+        from unittest.mock import MagicMock
+        from src.scheduler.scheduler import TradingScheduler
+
+        sched = TradingScheduler(
+            decision_engine=MagicMock(), monitor=MagicMock(), store=MagicMock()
+        )
+        sched.job_missed_trade_review()   # must not raise
+
+    def test_the_watchlist_recorder_does_not_crash(self, config_without_analysis):
+        from unittest.mock import MagicMock
+        from src.scheduler.scheduler import TradingScheduler
+
+        sched = TradingScheduler(
+            decision_engine=MagicMock(), monitor=MagicMock(), store=MagicMock()
+        )
+        sched._record_watchlist_picks()   # must not raise
+
+
+class TestADisabledPatternIsNotAConfidenceFailure:
+    """
+    13 of the first 18 rows the live bot recorded scored 0.637-0.669 — above the
+    0.62 floor — and were filed as confidence-floor misses. They were all
+    full_ma_alignment_adx, a pattern switched off after four live losses. The
+    scorer's log line said "confidence=0.669 < 0.6", which is not even
+    arithmetically possible, and the recorder believed it.
+    """
+
+    def _engine(self, near_miss, disabled: list[str]):
+        from unittest.mock import MagicMock
+        from src.execution.decision_engine import DecisionEngine
+
+        engine = DecisionEngine(
+            risk_manager=MagicMock(), news_service=MagicMock(), near_miss_log=near_miss
+        )
+        engine.news.get_sentiment_summary.return_value = {"article_count": 0}
+        engine.config = _ConfigWithDisabled(engine.config, disabled)
+        engine.detector = MagicMock()
+        engine.detector.detect_actionable.return_value = [MagicMock()]
+        engine.scorer = MagicMock()
+        return engine
+
+    def _blocked(self, pattern: str, confidence: float):
+        from src.signals.confidence_scorer import ScoredSignal
+        return ScoredSignal(
+            ticker="AAAA", direction="BUY", strategy="trend_following", pattern=pattern,
+            strength=0.72, confidence=confidence, base_confidence=confidence,
+            regime_multiplier=1.0, volume_multiplier=1.0, sentiment_multiplier=1.0,
+            reason="", blocked=True,
+            block_reason=f"Pattern '{pattern}' is disabled in config",
+            features_snapshot={},
+        )
+
+    def test_a_disabled_pattern_gets_its_own_gate(self, tmp_path: Path):
+        log = _log(tmp_path)
+        engine = self._engine(log, ["full_ma_alignment_adx"])
+        engine.scorer.score_all.return_value = [
+            self._blocked("full_ma_alignment_adx", 0.669)
+        ]
+
+        engine.decide("AAAA", pd.DataFrame(), entry_price=46.70, portfolio=None)
+
+        row = log.load_all().iloc[0]
+        assert row["gate"] == "pattern_disabled"
+        assert "switched off" in row["gate_detail"]
+
+    def test_it_is_recorded_even_though_it_scored_above_the_floor(self, tmp_path: Path):
+        """
+        The near-miss margin must not apply: the score had nothing to do with it,
+        and a 0.669 setup being turned down is the most interesting row on the page.
+        """
+        log = _log(tmp_path)
+        engine = self._engine(log, ["full_ma_alignment_adx"])
+        engine.scorer.score_all.return_value = [
+            self._blocked("full_ma_alignment_adx", 0.669)
+        ]
+
+        engine.decide("AAAA", pd.DataFrame(), entry_price=46.70, portfolio=None)
+
+        row = log.load_all().iloc[0]
+        assert float(row["confidence"]) == pytest.approx(0.669)
+        assert float(row["confidence"]) > float(row["confidence_floor"])
+
+    def test_a_genuine_near_floor_miss_keeps_the_floor_gate(self, tmp_path: Path):
+        log = _log(tmp_path)
+        engine = self._engine(log, ["full_ma_alignment_adx"])
+        floor = float(engine.config.effective_risk.min_confidence)
+        engine.scorer.score_all.return_value = [self._blocked("death_cross", floor - 0.01)]
+
+        engine.decide("AAAA", pd.DataFrame(), entry_price=10.0, portfolio=None)
+
+        assert log.load_all().iloc[0]["gate"] == "confidence_floor"
+
+    def test_a_disabled_pattern_still_counts_toward_its_gate_verdict(self):
+        """
+        It was switched off on evidence; whether that still holds is exactly what
+        this page is for, so it must not be excluded from the win rate.
+        """
+        from src.monitoring.missed_trades import GATES_THAT_COULD_HAVE_TRADED
+        from src.monitoring.near_miss_log import GATE_PATTERN_DISABLED
+
+        assert GATE_PATTERN_DISABLED in GATES_THAT_COULD_HAVE_TRADED
+
+    def test_the_gate_reads_in_plain_words(self):
+        from src.monitoring.missed_trades import GATE_LABELS
+        from src.monitoring.near_miss_log import GATE_PATTERN_DISABLED
+
+        label = GATE_LABELS[GATE_PATTERN_DISABLED]
+        assert "switched off" in label
+        assert "pattern" not in label.lower(), "jargon — say what it means"
+
+
+class _ConfigWithDisabled:
+    """Config wrapper pinning signals.disabled_patterns for a test."""
+
+    def __init__(self, inner, disabled: list[str]):
+        self._inner = inner
+        self._disabled = disabled
+
+    def __getattr__(self, name):
+        if name == "signals":
+            class _S:
+                disabled_patterns = self._disabled
+            return _S()
+        return getattr(self._inner, name)
+
+
+class TestTheScorerGatesOnTheFloorInForce:
+    """
+    The scorer blocked at risk.min_confidence (0.60) while the bot runs live on
+    live_risk (0.62), so its log line disagreed with the floor actually in force
+    and a 0.60-0.62 signal was stopped one step later by RiskManager instead —
+    the same outcome under the wrong reason.
+    """
+
+    def test_the_scorer_reads_the_effective_floor(self):
+        import inspect
+        from src.signals import confidence_scorer
+
+        src = inspect.getsource(confidence_scorer.ConfidenceScorer.score)
+        assert "self.config.effective_risk.min_confidence" in src
+        assert "self.config.risk.min_confidence" not in src
+
+    def test_risk_manager_already_enforced_that_floor(self):
+        """
+        Why this is a relabelling and not a new restriction: the same floor was
+        already being applied one step later.
+        """
+        import inspect
+        from src.risk.risk_manager import RiskManager
+
+        src = inspect.getsource(RiskManager.validate)
+        assert "cfg = self.config.effective_risk" in src
+        assert "signal.confidence < cfg.min_confidence" in src

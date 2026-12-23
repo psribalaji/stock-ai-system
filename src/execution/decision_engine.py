@@ -23,7 +23,12 @@ from src.config import get_config
 from src.signals.signal_detector import SignalDetector
 from src.signals.confidence_scorer import ConfidenceScorer, ScoredSignal
 from src.risk.risk_manager import RiskManager, PortfolioState, RiskDecision
-from src.monitoring.near_miss_log import GATE_CONFIDENCE_FLOOR, GATE_REGIME_DOWNTREND, GATE_RISK
+from src.monitoring.near_miss_log import (
+    GATE_CONFIDENCE_FLOOR,
+    GATE_PATTERN_DISABLED,
+    GATE_REGIME_DOWNTREND,
+    GATE_RISK,
+)
 
 
 @dataclass
@@ -106,31 +111,57 @@ class DecisionEngine:
         except Exception as exc:
             logger.debug(f"[DecisionEngine] Near-miss not recorded: {exc}")
 
-    def _record_confidence_near_misses(
+    def _record_blocked_signal_near_misses(
         self,
         ticker: str,
         scored_signals: list[ScoredSignal],
         entry_price: float,
     ) -> None:
         """
-        Record signals that came close to the confidence floor and missed.
+        Record the best blocked signal under the reason that actually blocked it.
 
-        Only the best of them is recorded, and only when it was within
-        analysis.near_miss_confidence_margin of the floor. A signal that scored
-        far below says nothing about the floor being too high, and recording
-        every one would bury the ones that nearly made it.
+        Two different things reach this point and they must not share a label:
+
+        * A pattern listed in signals.disabled_patterns is blocked whatever it
+          scored. On the first live day 13 of 18 rows were such blocks, scoring
+          0.637 to 0.669 — comfortably ABOVE the floor — and every one was filed
+          as a confidence-floor miss, because the scorer's log line reported
+          them that way. Left alone the page would have shown the confidence
+          floor turning down 0.64-0.67 winners it never touched.
+        * A genuine near miss on the floor, which is recorded only when it came
+          within analysis.near_miss_confidence_margin. A signal that scored far
+          below says nothing about the floor being too high.
 
         Args:
             ticker: Symbol.
             scored_signals: Every signal scored this cycle, all of them blocked.
-            entry_price: Price the signal was scored at.
+            entry_price: Price the signals were scored at.
         """
         if self.near_miss is None or not scored_signals:
             return
 
+        disabled = set(getattr(self.config.signals, "disabled_patterns", []) or [])
+        best = max(scored_signals, key=lambda s: s.confidence)
+
+        if getattr(best, "pattern", "") in disabled:
+            self._record_near_miss(
+                ticker=ticker,
+                gate=GATE_PATTERN_DISABLED,
+                gate_detail=(
+                    f"scored {best.confidence:.3f}, but the '{best.pattern}' setup is "
+                    f"switched off in config, so the score did not come into it"
+                ),
+                direction=best.direction,
+                strategy=best.strategy,
+                pattern=best.pattern,
+                confidence=best.confidence,
+                price_at_pick=entry_price,
+            )
+            return
+
         floor  = float(getattr(self.config.effective_risk, "min_confidence", 0.0) or 0.0)
-        margin = float(getattr(self.config.analysis, "near_miss_confidence_margin", 0.15))
-        best   = max(scored_signals, key=lambda s: s.confidence)
+        margin = float(getattr(getattr(self.config, "analysis", None),
+                               "near_miss_confidence_margin", 0.15))
         if best.confidence < floor - margin:
             return
 
@@ -233,7 +264,7 @@ class DecisionEngine:
         passed = [s for s in scored_signals if not s.blocked]
         if not passed:
             logger.info(f"[DecisionEngine] All signals blocked (low confidence) for {ticker}")
-            self._record_confidence_near_misses(ticker, scored_signals, entry_price)
+            self._record_blocked_signal_near_misses(ticker, scored_signals, entry_price)
             return []
 
         # ── Step 2a: Hard regime gate ─────────────────────────────────
