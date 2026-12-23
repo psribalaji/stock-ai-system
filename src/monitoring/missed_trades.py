@@ -128,6 +128,10 @@ class ScoredPick:
         target_hit_day: Trading day the target would have been hit, or None.
         simulated_outcome: "target", "stop", "open" or None when unmeasurable.
         error: Why the pick could not be scored at all.
+        too_recent: True when nothing is wrong and the closes simply have not
+            happened yet. A pick made today cannot have a forward close, and
+            saying "no price history" about it sends someone looking for a
+            fault that is not there.
     """
 
     ticker: str
@@ -142,6 +146,7 @@ class ScoredPick:
     target_hit_day: Optional[int] = None
     simulated_outcome: Optional[str] = None
     error: Optional[str] = None
+    too_recent: bool = False
 
     def at(self, days: int) -> Optional[HorizonResult]:
         """
@@ -238,10 +243,65 @@ def _price_on_or_before(prices: pd.Series, pick_date: str) -> Optional[float]:
     return float(on_or_before.sort_index().iloc[-1])
 
 
+def _why_nothing_after(
+    ticker: str,
+    pick_date: str,
+    prices: Optional[pd.Series],
+    as_of: Optional[pd.Timestamp] = None,
+) -> tuple[str, bool]:
+    """
+    Say why a pick has no price after it — waiting, or broken.
+
+    These were one message, "no price history for X after <date>", which is the
+    wording for a failure. Every pick made today hits it, because a forward
+    close cannot exist yet, and the page read as though the price feed were
+    down on the one day it was working.
+
+    There is no trading calendar here and none is guessed. Two things are
+    waiting rather than broken: a pick dated today or later, since no day has
+    closed since, and a pick the stored history already reaches — if the last
+    close on record is the pick day itself, nothing has closed after it yet. A
+    pick in the past that the history does not even reach is a genuine gap, and
+    names the last day actually held so it can be chased.
+
+    Args:
+        ticker: Symbol, for the message.
+        pick_date: YYYY-MM-DD of the pick.
+        prices: The closes that were read, or None/empty when the read failed.
+        as_of: The day to judge against; today by default.
+
+    Returns:
+        (message, too_recent).
+    """
+    if prices is None or len(prices) == 0:
+        return (f"the price history for {ticker} could not be read", False)
+
+    today = (pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now()).normalize()
+    pick_day = pd.Timestamp(pick_date).normalize()
+    recorded = _as_days(prices.index).dropna()
+    last_close = recorded.max() if len(recorded) else None
+
+    waiting = pick_day >= today or (last_close is not None and last_close >= pick_day)
+    if waiting:
+        return (
+            f"too recent to measure — no day has closed since {pick_day.date()}; "
+            f"the first figure lands after the next trading day's close",
+            True,
+        )
+
+    held_to = "nothing" if last_close is None else str(last_close.date())
+    return (
+        f"price history for {ticker} stops at {held_to}, before this pick — "
+        f"the stored bars need a sync",
+        False,
+    )
+
+
 def score_pick(
     row: pd.Series,
     prices: Optional[pd.Series],
     benchmark: Optional[pd.Series] = None,
+    as_of: Optional[pd.Timestamp] = None,
 ) -> ScoredPick:
     """
     Score one recorded pick against what the price did next.
@@ -251,9 +311,14 @@ def score_pick(
         prices: Closes for this ticker indexed by date, covering the pick day
             onwards. None or empty means the price read failed.
         benchmark: Closes for the benchmark over the same dates, or None.
+        as_of: The day to judge "too recent" against; today by default. A
+            parameter so a test can pin it rather than depending on the date
+            the suite happens to run on.
 
     Returns:
         A ScoredPick. Unmeasurable horizons are None with an error, never 0.0.
+        A pick with no forward close yet is marked `too_recent`, which is a
+        different thing from a price read that failed.
     """
     ticker = str(row.get("ticker", ""))
     pick_date = str(row.get("pick_date", ""))
@@ -278,7 +343,7 @@ def score_pick(
 
     after = _series_after(prices, pick_date) if prices is not None else pd.Series(dtype="float64")
     if after.empty:
-        pick.error = f"no price history for {ticker} after {pick_date}"
+        pick.error, pick.too_recent = _why_nothing_after(ticker, pick_date, prices, as_of)
         return pick
 
     bench_after = _series_after(benchmark, pick_date) if benchmark is not None else pd.Series(dtype="float64")
@@ -371,6 +436,7 @@ def score_picks(
     log: pd.DataFrame,
     price_lookup: Callable[[str], Optional[pd.Series]],
     benchmark: Optional[pd.Series] = None,
+    as_of: Optional[pd.Timestamp] = None,
 ) -> list[ScoredPick]:
     """
     Score every recorded pick.
@@ -381,6 +447,7 @@ def score_picks(
             date, or None when the read failed. A failure becomes an error on
             the pick, never a substituted price.
         benchmark: Closes for the benchmark, or None.
+        as_of: The day to judge "too recent" against; today by default.
 
     Returns:
         One ScoredPick per row, in the log's order.
@@ -399,7 +466,7 @@ def score_picks(
                 cache[ticker] = None
                 row = row.copy()
                 row["_lookup_error"] = f"{type(exc).__name__}: {exc}"
-        out.append(score_pick(row, cache.get(ticker), benchmark))
+        out.append(score_pick(row, cache.get(ticker), benchmark, as_of=as_of))
     return out
 
 
