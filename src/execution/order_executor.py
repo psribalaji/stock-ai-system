@@ -74,11 +74,13 @@ class OrderExecutor:
         alpaca_client=None,
         store: Optional[ParquetStore] = None,
         dry_run: bool = False,
+        near_miss_log=None,
     ) -> None:
         self.config   = get_config()
         self._alpaca  = alpaca_client   # lazy init via _get_client()
         self.store    = store or ParquetStore(self.config.data.storage_path)
         self.dry_run  = dry_run
+        self.near_miss = near_miss_log  # told about skips; never consulted
         self._kill_switch_active = False
         self._trailing_stops: dict[str, dict] = self._load_trailing_stops()
         self._take_profits: dict[str, float] = self._load_take_profits()
@@ -88,6 +90,36 @@ class OrderExecutor:
 
         mode = "DRY-RUN" if dry_run else self.config.trading.mode.upper()
         logger.info(f"[OrderExecutor] Initialised — mode: {mode}")
+
+    def _record_near_miss(self, decision: TradeDecision, reason: str) -> None:
+        """
+        Tell the near-miss log about an order this executor skipped.
+
+        Recording never affects execution: no log, or a log that raises, leaves
+        the skip exactly as it was.
+
+        Args:
+            decision: The decision that was skipped.
+            reason: The executor's own sentence for why.
+        """
+        if self.near_miss is None:
+            return
+        try:
+            from src.monitoring.near_miss_log import gate_for_reason
+            self.near_miss.record(
+                ticker=decision.ticker,
+                gate=gate_for_reason(reason),
+                gate_detail=reason,
+                direction=decision.direction,
+                strategy=decision.strategy,
+                pattern=decision.pattern,
+                confidence=decision.confidence,
+                price_at_pick=decision.entry_price or None,
+                would_stop_at=decision.stop_loss_price or None,
+                would_target_at=decision.take_profit_price or None,
+            )
+        except Exception as exc:
+            logger.debug(f"[OrderExecutor] Near-miss not recorded: {exc}")
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -183,6 +215,10 @@ class OrderExecutor:
                 f"[OrderExecutor] SKIPPED {decision.ticker} "
                 f"{decision.direction}: {skip_reason}"
             )
+            # Record it, then carry on exactly as before. This is the last gate
+            # a pick meets: it had cleared confidence, the regime and every risk
+            # rule, so a gate that is too tight shows up here first.
+            self._record_near_miss(decision, skip_reason)
             return self._make_result(decision, trade_id,
                                      status="skipped", error=skip_reason)
 

@@ -134,9 +134,18 @@ def main() -> None:
     # ── Wire up components ────────────────────────────────────────────────────
     store    = ParquetStore(cfg.data.storage_path)
     monitor  = ModelMonitor()
+
+    # One near-miss log shared by the engine and the executor, so every gate a
+    # pick can meet writes to the same file. It only ever records: both of them
+    # tell it what they decided, neither asks it anything.
+    from src.monitoring.near_miss_log import NearMissLog
+    near_miss = NearMissLog()
+    if near_miss.enabled:
+        logger.info("[PaperTrading] Recording declined picks for the missed-trades review")
+
     # dry_run=True means orders are logged but never sent to Alpaca
-    executor = OrderExecutor(dry_run=args.dry_run_now)
-    engine   = DecisionEngine()
+    executor = OrderExecutor(dry_run=args.dry_run_now, near_miss_log=near_miss)
+    engine   = DecisionEngine(near_miss_log=near_miss)
 
     # Record completed trades in monitor (loads from existing audit log)
     audit = store.load_audit()

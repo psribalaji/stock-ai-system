@@ -295,6 +295,20 @@ class TradingScheduler:
                 misfire_grace_time=_MISFIRE_GRACE_SEC,
             )
 
+        # 7. Weekly missed-trades review — Sunday morning ET, after the drift
+        # check. It reads the near-miss log and scores the picks forward; it
+        # places nothing and changes nothing.
+        an_cfg = getattr(self.config, "analysis", None)
+        if an_cfg and getattr(an_cfg, "near_miss_log_enabled", False):
+            self._scheduler.add_job(
+                self.job_missed_trade_review,
+                CronTrigger(day_of_week="sun", hour=9, minute=17, timezone=ET),
+                id="missed_trade_review",
+                name="Weekly missed-trades review",
+                max_instances=1,
+                misfire_grace_time=3600,
+            )
+
         logger.info(f"[Scheduler] Registered jobs: {self.get_jobs()}")
 
     # ── Jobs ──────────────────────────────────────────────────────────────────
@@ -480,6 +494,8 @@ class TradingScheduler:
                 price_map=price_map,
                 portfolio=portfolio,
             )
+
+            self._record_watchlist_picks()
 
             try:
                 from src.notifications import notify
@@ -847,6 +863,122 @@ class TradingScheduler:
 
         except Exception as exc:
             logger.error(f"[Scheduler] discovery_scan failed: {exc}")
+
+    def _record_watchlist_picks(self) -> None:
+        """
+        Record the comparison watchlist alongside the declined picks.
+
+        These names (analysis.missed_trade_watchlist — PANW to start) are the
+        owner's own, followed so the review can say how the bot did against
+        stocks it was never going to buy. Recording one here does NOT approve,
+        enable or size anything: the row carries source="watchlist", the
+        scoring treats it as comparison only, and no part of the trading path
+        reads this log.
+
+        The near-miss log keeps one row per ticker per day, so calling this on
+        every 30-minute cycle records the first price of the day and then
+        refreshes nothing that matters.
+        """
+        try:
+            names = list(getattr(self.config.analysis, "missed_trade_watchlist", []) or [])
+            if not names:
+                return
+
+            from src.monitoring.near_miss_log import NearMissLog, SOURCE_WATCHLIST
+
+            log = NearMissLog()
+            if not log.enabled:
+                return
+
+            for ticker in names:
+                price = None
+                try:
+                    df = self.store.load_ohlcv(ticker)
+                    if df is not None and not df.empty:
+                        price = float(df["close"].iloc[-1])
+                except Exception as exc:
+                    logger.debug(f"[MissedTrades] No stored price for {ticker}: {exc}")
+
+                # Recorded even without a price: the scoring reports it as
+                # unmeasurable, which is the truth, rather than the row going
+                # missing and the ticker looking like it was never followed.
+                log.record(
+                    ticker=ticker,
+                    gate="watchlist",
+                    source=SOURCE_WATCHLIST,
+                    gate_detail="followed for comparison only — never traded",
+                    price_at_pick=price,
+                )
+        except Exception as exc:
+            logger.debug(f"[MissedTrades] Watchlist not recorded: {exc}")
+
+    def job_missed_trade_review(self) -> None:
+        """
+        Score the picks the bot declined and send one short summary.
+
+        Reads the near-miss log, fetches the price history each pick needs, and
+        reports per gate how many of its blocked picks went on to rise. It
+        places no orders, changes no config and touches no position — the whole
+        job is reading and arithmetic.
+
+        A price read that fails is reported as a failure. Nothing is estimated:
+        a pick that cannot be measured is counted as unmeasured and named as
+        such, because a stand-in figure here would read as a verdict on a gate.
+        """
+        logger.info("[Scheduler] Running missed_trade_review job")
+
+        try:
+            from src.monitoring.near_miss_log import NearMissLog
+            from src.monitoring.missed_trades import (
+                score_picks, summarise_by_gate, weekly_summary,
+            )
+
+            log = NearMissLog().load_all()
+            if log.empty:
+                logger.info("[MissedTrades] Nothing recorded yet — no review to run")
+                return
+
+            an_cfg = self.config.analysis
+            days   = int(getattr(an_cfg, "weekly_summary_days", 7))
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+            recent = log[log["pick_date"] >= cutoff]
+            if recent.empty:
+                logger.info(f"[MissedTrades] No picks declined in the last {days} days")
+                return
+
+            failures: list[str] = []
+
+            def prices_for(ticker: str):
+                """Closes for one ticker, or None when the read failed."""
+                try:
+                    df = self.store.load_ohlcv(ticker)
+                    if df is None or df.empty:
+                        failures.append(f"{ticker}: no stored price history")
+                        return None
+                    frame = df.set_index("timestamp") if "timestamp" in df.columns else df
+                    return frame["close"]
+                except Exception as exc:
+                    failures.append(f"{ticker}: {type(exc).__name__}: {exc}")
+                    return None
+
+            benchmark = prices_for(getattr(an_cfg, "benchmark", "SPY"))
+            picks     = score_picks(recent, prices_for, benchmark)
+            verdicts  = summarise_by_gate(picks, horizon=10)
+            message   = weekly_summary(verdicts, picks)
+
+            logger.info(f"[MissedTrades] {message}")
+            if failures:
+                # Say what could not be read, in the reader's own interest: a
+                # quiet gap here looks exactly like a gate with nothing to report.
+                detail = "; ".join(failures[:5])
+                logger.warning(f"[MissedTrades] Price reads that failed: {detail}")
+                message += f"\nCould not measure {len(failures)}: {detail}"
+
+            from src.notifications import notify
+            notify(message, level="info")
+
+        except Exception as exc:
+            logger.error(f"[Scheduler] missed_trade_review failed: {exc}")
 
     def job_recalibrate(self) -> None:
         """
