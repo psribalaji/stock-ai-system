@@ -27,6 +27,25 @@ import streamlit as st
 _HORIZON_CHOICES = (1, 3, 5, 10)
 
 
+def _analysis_config():
+    """
+    The config's `analysis` section, or None when this process has an older one.
+
+    Streamlit Cloud serves new dashboard files against the `src` modules the
+    container already holds, and a module it has never loaded — such as
+    `src.monitoring.near_miss_log` — is read from disk regardless. New page plus
+    old `src.config` is therefore a real state, and in it `get_config()` returns
+    an AppConfig with no `analysis` attribute at all. Reading it directly took
+    the whole page down with an AttributeError the moment this section shipped.
+
+    Returns:
+        The analysis config, or None. Callers use getattr with their own
+        default, so the page degrades rather than failing.
+    """
+    from src.config import get_config
+    return getattr(get_config(), "analysis", None)
+
+
 def _load_near_miss() -> tuple[pd.DataFrame, Optional[str]]:
     """
     Load the near-miss log.
@@ -198,12 +217,15 @@ def render_missed_trades_page() -> None:
         help="Trading days, so weekends and holidays do not count.",
     )
 
-    from src.config import get_config
     from src.monitoring.missed_trades import score_picks, summarise_by_gate
 
     failures: list[str] = []
     lookup = _price_lookup_factory(failures)
-    benchmark_ticker = getattr(get_config().analysis, "benchmark", "SPY")
+    # getattr on `.analysis` itself, not on an attribute of it: Streamlit Cloud
+    # serves new dashboard files against the src modules already in memory, so
+    # a config from before this section existed reaches this line and
+    # `get_config().analysis` raises before any default can apply.
+    benchmark_ticker = getattr(_analysis_config(), "benchmark", "SPY")
     benchmark = lookup(benchmark_ticker)
 
     with st.spinner("Reading what happened next..."):

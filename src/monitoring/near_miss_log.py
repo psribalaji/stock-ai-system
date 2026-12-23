@@ -33,6 +33,7 @@ from src.config import get_config
 # on; the detail column holds the gate's own sentence.
 GATE_CONFIDENCE_FLOOR = "confidence_floor"    # scored below the minimum to trade
 GATE_REGIME_DOWNTREND = "regime_downtrend"    # index below its 200-day MA
+GATE_PATTERN_DISABLED = "pattern_disabled"    # pattern switched off in config
 GATE_RISK             = "risk_rules"          # RiskManager said no (size, exposure, limits)
 GATE_COOLDOWN         = "cooldown"            # re-entry blocked after an exit
 GATE_REENTRY_BAR      = "reentry_bar"         # higher bar for 30 days after a stop
@@ -123,7 +124,10 @@ class NearMissLog:
         self._sync = self.config.data.sync_to_s3 if sync_to_s3 is None else sync_to_s3
         self._enabled = (
             enabled if enabled is not None
-            else bool(getattr(self.config.analysis, "near_miss_log_enabled", False))
+            # getattr on `.analysis` itself: an older src.config in memory has no
+            # such section, and reading the log must not depend on it.
+            else bool(getattr(getattr(self.config, "analysis", None),
+                              "near_miss_log_enabled", False))
         )
 
     @property

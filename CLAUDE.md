@@ -251,6 +251,21 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   fix, and `_SOURCE_PREFIX` exists so tests can point this at a package of their
   own — dropping the real `src` mid-suite would take `conftest`'s S3 guard with
   it.
+- A NEW `config.yaml` SECTION IS A DASHBOARD HAZARD, because of the rule above.
+  A submodule the container has never imported is read from disk even beside a
+  stale sibling, so "new `src.monitoring.*` plus the old `src.config` already in
+  memory" is a real state, and in it `get_config()` returns an `AppConfig` with
+  no such attribute at all. `cfg.analysis.benchmark` then raises `AttributeError`
+  and Streamlit replaces the WHOLE PAGE with a redacted error — this took the
+  Missed Trades page down the day it shipped. Reach a young section through
+  `getattr(getattr(cfg, "analysis", None), "field", default)`, never
+  `getattr(cfg.analysis, "field", default)`, which raises before the default can
+  apply. The smoke suite cannot catch it: it renders against the current config,
+  where the section always exists, so the cover is a unit test with a config
+  object that refuses the attribute (`tests/test_missed_trades.py`,
+  `_ConfigWithoutAnalysis` — patch the `get_config` each module BOUND at import,
+  not `src.config`'s). A read path must degrade to the default; a write path may
+  switch itself off, as `NearMissLog` does.
 - The dashboard is read by someone who does not speak the trade. Labels say what
   a figure is, not what the industry calls it: "Up or down on what you hold",
   not "Open P&L"; "The market (S&P 500)", not "SPY"; "You did N% better than the
@@ -397,9 +412,22 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
     scored every cycle, so a gate that turns it down is already recorded with
     its real confidence. PANW, the first name asked for, is already tradeable;
     a test fails if a tradeable ticker is added to that list.
+  - **The gate recorded is the one that actually stopped it.** A near-miss row
+    is only worth having if the gate name is true, and the scorer's own log
+    line was not: a disabled pattern sets `blocked` with a message about the
+    pattern, yet the line still read `confidence=0.669 < 0.6` and the recorder
+    believed it, filing 13 of the first 18 rows under `confidence_floor` at
+    scores ABOVE the floor. `_record_blocked_signal_near_misses` therefore tests
+    `signals.disabled_patterns` BEFORE the floor and records
+    `GATE_PATTERN_DISABLED`, whatever the score — the near-floor margin does not
+    apply, since the score had nothing to do with the refusal, and a 0.67 setup
+    turned down is the most interesting row on the page. A new gate goes in
+    ahead of the floor the same way.
   `GATES_THAT_COULD_HAVE_TRADED` is what the per-gate win rate counts: a SELL
   the bot could not place, or a stock it already held, is not a missed
   opportunity and would flatter or damn a gate it says nothing about.
+  A disabled pattern DOES count: it was switched off on evidence, and whether
+  that still holds is exactly the question this page exists to answer.
   `reads_as_too_tight` needs ten scored picks, a win rate over 60% and a
   positive median excess — it starts a look, it does not win an argument about
   loosening a risk rule.
@@ -467,7 +495,14 @@ final_confidence   = base_confidence × regime_multiplier × volume_multiplier
                      clamped to [0.0, 1.0]
 ```
 
-Signals below 0.60 are **blocked** — never reach DecisionEngine.
+Signals below the floor are **blocked** — never reach DecisionEngine. The floor
+is `effective_risk.min_confidence`, not `risk.min_confidence`: in live mode the
+bot trades on `live_risk` (0.62), and `ConfidenceScorer` gating on the paper
+0.60 printed a block line that disagreed with the floor in force, and labelled
+the near-miss row with a threshold the bot was not using. `RiskManager.validate()`
+already applied the effective floor, so a 0.60-0.62 signal was stopped either
+way — the same outcome under the wrong reason, one step late. Anything else
+reading a limit the bot trades on uses `effective_risk` too.
 
 ---
 

@@ -33,6 +33,7 @@ from src.monitoring.near_miss_log import (
     GATE_COOLDOWN,
     GATE_NO_POSITION,
     GATE_OTHER,
+    GATE_PATTERN_DISABLED,
     GATE_REENTRY_BAR,
     GATE_REGIME_DOWNTREND,
     GATE_RISK,
@@ -50,6 +51,7 @@ HORIZONS: tuple[int, ...] = (1, 3, 5, 10)
 GATE_LABELS: dict[str, str] = {
     GATE_CONFIDENCE_FLOOR: "Scored below the minimum confidence to trade",
     GATE_REGIME_DOWNTREND: "The market was in a downtrend, so no new buys",
+    GATE_PATTERN_DISABLED: "This kind of setup is switched off after past losses",
     GATE_RISK:             "A risk rule said no (size, exposure or open positions)",
     GATE_COOLDOWN:         "Sold recently — buying back is blocked for 4 hours",
     GATE_REENTRY_BAR:      "Stopped out in the last 30 days, so a higher bar applies",
@@ -73,6 +75,10 @@ SOURCE_LABELS: dict[str, str] = {
 GATES_THAT_COULD_HAVE_TRADED: frozenset[str] = frozenset({
     GATE_CONFIDENCE_FLOOR,
     GATE_REGIME_DOWNTREND,
+    # A switched-off pattern belongs here: it was switched off on the evidence
+    # of four live losses, and whether that still holds is exactly the kind of
+    # question this page exists to answer.
+    GATE_PATTERN_DISABLED,
     GATE_RISK,
     GATE_COOLDOWN,
     GATE_REENTRY_BAR,

@@ -880,7 +880,8 @@ class TradingScheduler:
         refreshes nothing that matters.
         """
         try:
-            names = list(getattr(self.config.analysis, "missed_trade_watchlist", []) or [])
+            names = list(getattr(getattr(self.config, "analysis", None),
+                                 "missed_trade_watchlist", []) or [])
             if not names:
                 return
 
@@ -938,7 +939,10 @@ class TradingScheduler:
                 logger.info("[MissedTrades] Nothing recorded yet — no review to run")
                 return
 
-            an_cfg = self.config.analysis
+            an_cfg = getattr(self.config, "analysis", None)
+            if an_cfg is None:
+                logger.warning("[MissedTrades] No analysis config — review skipped")
+                return
             days   = int(getattr(an_cfg, "weekly_summary_days", 7))
             cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
             recent = log[log["pick_date"] >= cutoff]
