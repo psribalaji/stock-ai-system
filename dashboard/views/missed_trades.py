@@ -140,6 +140,35 @@ def pick_rows(picks: list, horizon: int) -> list[dict]:
     return rows
 
 
+_NUMERIC_COLUMNS = ("Score", "Price then", "Move after", "The market", "Better by")
+
+
+def pick_table(rows: list[dict]) -> pd.DataFrame:
+    """
+    The picks as a frame Streamlit renders without inventing words.
+
+    `pick_rows` puts None wherever a figure is unknown, which is right. But a
+    column whose every value is None lands in the frame as dtype object, and
+    Streamlit prints the literal "None" in each cell — which reads as a value,
+    and next to "no price history" read as a failure. Forcing the figure
+    columns to float turns None into NaN, which renders as an empty cell: the
+    honest display of "not known", with the reason in its own column.
+
+    Args:
+        rows: What pick_rows returned.
+
+    Returns:
+        A DataFrame with every figure column numeric. Empty in, empty out.
+    """
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    for column in frame.columns:
+        if str(column).startswith(_NUMERIC_COLUMNS):
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    return frame
+
+
 def _confidence_of(pick) -> Optional[float]:
     """
     The score a pick got, or None when it was never scored.
@@ -281,7 +310,7 @@ def render_missed_trades_page() -> None:
     st.subheader("Every stock that was turned down")
     rows = pick_rows(picks, horizon)
     if rows:
-        st.dataframe(pd.DataFrame(rows), hide_index=True)
+        st.dataframe(pick_table(rows), hide_index=True)
     else:
         st.info("Nothing recorded for this window.")
 

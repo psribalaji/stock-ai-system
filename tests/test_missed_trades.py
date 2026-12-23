@@ -234,7 +234,8 @@ class TestScoringOnePick:
         pick = score_pick(_row(), None)
 
         assert pick.error is not None
-        assert "no price history" in pick.error
+        assert "could not be read" in pick.error
+        assert pick.too_recent is False, "a failed read is not the same as waiting"
         assert pick.horizons == []
 
     def test_a_pick_with_no_recorded_price_says_so(self):
@@ -728,7 +729,7 @@ class TestTheDashboardRows:
 
         rows = pick_rows([score_pick(_row(), None)], horizon=10)
 
-        assert "no price history" in rows[0]["Not measured"]
+        assert "could not be read" in rows[0]["Not measured"]
 
 
 class TestBarsWithATimeOfDay:
@@ -1025,3 +1026,162 @@ class TestTheScorerGatesOnTheFloorInForce:
         src = inspect.getsource(RiskManager.validate)
         assert "cfg = self.config.effective_risk" in src
         assert "signal.confidence < cfg.min_confidence" in src
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Waiting is not failing
+#
+# Every pick made today hit the one "no price history for X after <date>"
+# message, because a forward close cannot exist yet. On the page's first real
+# day that was every row, and it read as though the price feed were down on the
+# one day nothing was wrong with it.
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestAPickTooRecentToMeasure:
+
+    def test_a_pick_made_today_reads_as_waiting_not_broken(self):
+        from src.monitoring.missed_trades import score_pick
+
+        prices = _closes("2026-12-14", [100.0] * 8)      # ends before today
+        pick = score_pick(
+            _row(pick_date="2026-12-23"), prices, as_of=pd.Timestamp("2026-12-23")
+        )
+
+        assert pick.too_recent is True
+        assert "too recent" in pick.error
+        assert "no price history" not in pick.error
+
+    def test_it_says_when_a_figure_will_appear(self):
+        from src.monitoring.missed_trades import score_pick
+
+        pick = score_pick(
+            _row(pick_date="2026-12-23"),
+            _closes("2026-12-14", [100.0] * 8),
+            as_of=pd.Timestamp("2026-12-23"),
+        )
+
+        assert "next trading day" in pick.error
+
+    def test_a_pick_on_the_last_recorded_day_is_waiting(self):
+        """
+        Yesterday's pick with yesterday's close as the newest on record: no day
+        has closed since, which is waiting, whatever today's date is.
+        """
+        from src.monitoring.missed_trades import score_pick
+
+        prices = _closes("2026-12-16", [100.0] * 5)      # last business day 2026-12-22
+        pick = score_pick(
+            _row(pick_date="2026-12-22"), prices, as_of=pd.Timestamp("2026-12-23")
+        )
+
+        assert pick.too_recent is True
+
+    def test_a_failed_price_read_is_still_reported_as_a_failure(self):
+        from src.monitoring.missed_trades import score_pick
+
+        pick = score_pick(_row(), None, as_of=pd.Timestamp("2026-12-23"))
+
+        assert pick.too_recent is False
+        assert "could not be read" in pick.error
+        assert pick.at(1) is None, "no figure may be invented for it"
+
+    def test_history_that_stops_before_an_older_pick_is_a_real_gap(self):
+        """
+        The one case the failure wording is for: the pick is weeks old and the
+        stored bars do not reach it. Name the last day actually held so it can
+        be chased.
+        """
+        from src.monitoring.missed_trades import score_pick
+
+        prices = _closes("2026-11-02", [100.0] * 5)      # stops early in November
+        pick = score_pick(
+            _row(pick_date="2026-12-01"), prices, as_of=pd.Timestamp("2026-12-23")
+        )
+
+        assert pick.too_recent is False
+        assert "stops at" in pick.error and "sync" in pick.error
+        assert "2026-11-06" in pick.error
+
+    def test_a_measurable_pick_is_untouched(self):
+        from src.monitoring.missed_trades import score_pick
+
+        pick = score_pick(
+            _row(pick_date="2026-12-01"),
+            _closes("2026-12-01", [100.0, 110.0] + [110.0] * 18),
+            as_of=pd.Timestamp("2026-12-23"),
+        )
+
+        assert pick.too_recent is False
+        assert pick.error is None
+        assert pick.at(1).return_pct == pytest.approx(10.0)
+
+    def test_as_of_defaults_to_today_so_production_needs_no_argument(self):
+        """
+        score_picks must not need the caller to know the date; the dashboard
+        passes nothing.
+        """
+        from src.monitoring.missed_trades import score_picks
+        from src.monitoring.near_miss_log import empty_log
+
+        today = str(pd.Timestamp.now().normalize().date())
+        log = pd.concat([empty_log(), pd.DataFrame([_row(pick_date=today).to_dict()])],
+                        ignore_index=True)
+
+        picks = score_picks(log, lambda t: _closes("2026-12-01", [100.0] * 3))
+
+        assert picks[0].too_recent is True
+
+
+class TestTheTableShowsBlanksNotTheWordNone:
+    """
+    pick_rows is right to put None where a figure is unknown, but a column of
+    all-None lands as dtype object and Streamlit prints the literal "None" in
+    every cell — which reads as a value, beside a reason that read as a fault.
+    """
+
+    def _rows(self):
+        from dashboard.views.missed_trades import pick_rows
+        from src.monitoring.missed_trades import score_pick
+
+        pick = score_pick(
+            _row(pick_date="2026-12-23"),
+            _closes("2026-12-14", [100.0] * 8),
+            as_of=pd.Timestamp("2026-12-23"),
+        )
+        return pick_rows([pick], 1)
+
+    def test_an_unknown_move_renders_as_an_empty_cell(self):
+        from dashboard.views.missed_trades import pick_table
+
+        frame = pick_table(self._rows())
+
+        for column in ("Move after 1 days", "The market", "Better by"):
+            assert frame[column].isna().all()
+            assert str(frame[column].dtype) != "object", (
+                "object dtype is what Streamlit prints as the word None"
+            )
+
+    def test_the_reason_column_says_too_recent(self):
+        rows = self._rows()
+
+        assert "too recent" in rows[0]["Not measured"]
+        assert "no price history" not in rows[0]["Not measured"]
+
+    def test_a_known_figure_survives_the_conversion(self):
+        from dashboard.views.missed_trades import pick_rows, pick_table
+        from src.monitoring.missed_trades import score_pick
+
+        pick = score_pick(
+            _row(pick_date="2026-12-01"),
+            _closes("2026-12-01", [100.0, 110.0] + [110.0] * 18),
+            as_of=pd.Timestamp("2026-12-23"),
+        )
+        frame = pick_table(pick_rows([pick], 1))
+
+        assert frame["Move after 1 days"].iloc[0] == pytest.approx(10.0)
+        assert frame["Price then"].iloc[0] == pytest.approx(100.0)
+
+    def test_no_rows_stays_empty(self):
+        from dashboard.views.missed_trades import pick_table
+
+        assert pick_table([]).empty
