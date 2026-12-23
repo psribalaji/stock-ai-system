@@ -400,7 +400,19 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
     this file.
   - **An unmeasurable figure is `None`, never `0.0`.** A pick too recent to
     have 10 trading days behind it, a price read that failed, a stock that was
-    never scored — each reads as blank with a reason. A `0.0` says "it went
+    never scored — each reads as blank with a reason. **Waiting and failing are
+    different reasons**, and `_why_nothing_after` separates them, because one
+    message covered both and every pick made today — the whole page on its
+    first real day — read "no price history", the wording for a broken feed, on
+    the one day nothing was broken. A pick dated today, or one the stored
+    history already reaches, is waiting (`too_recent`, and it says the figure
+    lands after the next trading day's close); a pick in the past the history
+    does not reach names the last day held and asks for a sync; a read that
+    returned nothing says it could not be read. No trading calendar is guessed
+    to decide this. The blank itself must also be blank: `pick_rows` returns
+    `None`, which in an all-unknown column lands as dtype object and Streamlit
+    prints the literal "None" in every cell, so `pick_table` forces the figure
+    columns to float and NaN renders as an empty cell. A `0.0` says "it went
     nowhere", which would be counted as a loss for the gate that blocked it.
     The pick day's own bar is not day 1: stored bars carry a time (02:00,
     05:00, sometimes a timezone), so both sides are normalised to dates in
