@@ -106,8 +106,10 @@ class TestNothingWasLost:
 
         covered = set(PAGES) | set(LEGACY_PAGES)
         assert set(_OLD_MENU) <= covered, set(_OLD_MENU) - covered
-        # 19 views then, 19 sections now.
-        assert len(all_sections()) == len(_OLD_MENU)
+        # 19 views went into the merge and all 19 are still reachable — that is
+        # what the subset check above pins. Sections added since are expected,
+        # so this is a floor, not an equality: a section REMOVED still fails it.
+        assert len(all_sections()) >= len(_OLD_MENU)
 
     def test_no_legacy_name_shadows_a_current_page(self):
         """A name cannot be both a page and a redirect; the page would win."""

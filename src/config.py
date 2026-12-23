@@ -244,6 +244,41 @@ class DiscoveryConfig(BaseModel):
         "reddit":   0.5,
     }
 
+class AnalysisConfig(BaseModel):
+    """
+    Looking back at what the bot did NOT do.
+
+    Recording a near miss changes no decision: the gates behave exactly as
+    before and the log is told about them afterwards. It is on by default
+    because a gate that is too tight is otherwise invisible — a losing trade
+    shows up in the account, a missed winner never does.
+    """
+
+    near_miss_log_enabled: bool = True
+
+    # Record a declined signal only when it was close to getting through. A
+    # signal that scored 0.20 says nothing about the floor being too high, and
+    # recording every one of them would bury the near misses that matter.
+    near_miss_confidence_margin: float = 0.15
+
+    # Names followed for comparison only. They are recorded with the declined
+    # picks and scored the same way, and they are NEVER traded or approved by
+    # being here — the watchlist is a measuring stick, not a universe.
+    #
+    # Empty by default, and a name that is already in assets.all_tradeable does
+    # not belong here: it is already scored every cycle, so a gate that turns it
+    # down is already recorded with its real confidence. PANW, the first name
+    # asked for, is already tradeable (see config.yaml assets.stocks), which is
+    # strictly better than watching it. tests/test_missed_trades.py fails if a
+    # tradeable ticker is ever added here.
+    missed_trade_watchlist: list[str] = []
+
+    # What a missed pick is measured against, and how long the weekly summary
+    # looks back.
+    benchmark: str = "SPY"
+    weekly_summary_days: int = 7
+
+
 class AppConfig(BaseModel):
     trading: TradingConfig = Field(default_factory=TradingConfig)
     assets: AssetsConfig = Field(default_factory=AssetsConfig)
@@ -259,6 +294,7 @@ class AppConfig(BaseModel):
     ml_ensemble: MLEnsembleConfig = Field(default_factory=MLEnsembleConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     discovery: DiscoveryConfig = Field(default_factory=DiscoveryConfig)
+    analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
 
     @property
     def is_live(self) -> bool:

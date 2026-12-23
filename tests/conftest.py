@@ -110,11 +110,42 @@ def no_s3_from_tests(monkeypatch, request):
     monkeypatch.setattr(ParquetStore, "_get_s3", _no_client)
 
 
+@pytest.fixture(autouse=True)
+def _no_near_miss_writes_into_the_repo(monkeypatch, request):
+    """
+    Keep the near-miss log out of the repo's own data/ directory.
+
+    It is on by default in config, and the scheduler records a watchlist row on
+    every scoring cycle — so a scheduler test built against the real config
+    wrote data/analysis/near_miss/YYYY-MM.parquet into the working tree. The
+    log is disabled here; a test that wants it passes base_path and
+    enabled=True explicitly, which bypasses this.
+    """
+    if "allow_near_miss_log" in request.keywords:
+        return
+
+    from src.monitoring.near_miss_log import NearMissLog
+
+    real_init = NearMissLog.__init__
+
+    def _disabled_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        if kwargs.get("enabled") is None and kwargs.get("base_path") is None:
+            self._enabled = False
+
+    monkeypatch.setattr(NearMissLog, "__init__", _disabled_init)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "allow_outbound_notifications: let this test call the notification "
         "senders directly (they are still blocked from the network)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "allow_near_miss_log: let this test build a NearMissLog from config "
+        "(it writes under the configured data path — give it a tmp_path)",
     )
     config.addinivalue_line(
         "markers",

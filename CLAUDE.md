@@ -370,6 +370,39 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   afresh and a run due during downtime is skipped, not made up — which is right
   here, since a catch-up cycle recomputes from current prices and would just be
   an extra cycle at an arbitrary minute.
+- The bot records what it turned DOWN, because the account only shows what it
+  did: a losing trade is obvious, a winner that was declined is invisible.
+  `src/monitoring/near_miss_log.py` writes one row per
+  (ticker, gate, direction, day) to `data/analysis/near_miss/YYYY-MM.parquet`,
+  and `missed_trades.py` scores them forward at 1/3/5/10 TRADING days against
+  `analysis.benchmark`, with what the bot's own stop and target would have
+  done. Three rules hold it together:
+  - **Recording never decides anything.** The gates decide first and the log is
+    told afterwards (`DecisionEngine._record_near_miss`,
+    `OrderExecutor._record_near_miss`); both swallow their own failures, and
+    `tests/test_missed_trades.py` pins that the same decision is reached with
+    no log at all and with one that raises. Nothing in the trading path reads
+    this file.
+  - **An unmeasurable figure is `None`, never `0.0`.** A pick too recent to
+    have 10 trading days behind it, a price read that failed, a stock that was
+    never scored — each reads as blank with a reason. A `0.0` says "it went
+    nowhere", which would be counted as a loss for the gate that blocked it.
+    The pick day's own bar is not day 1: stored bars carry a time (02:00,
+    05:00, sometimes a timezone), so both sides are normalised to dates in
+    `_as_days`, without which day 1 read back the price the pick was made at
+    and every move came out as exactly 0.00%.
+  - **A comparison name is not a universe.** `analysis.missed_trade_watchlist`
+    is followed and scored but never traded, approved or sized, and a ticker
+    already in `assets.all_tradeable` does not belong on it — it is already
+    scored every cycle, so a gate that turns it down is already recorded with
+    its real confidence. PANW, the first name asked for, is already tradeable;
+    a test fails if a tradeable ticker is added to that list.
+  `GATES_THAT_COULD_HAVE_TRADED` is what the per-gate win rate counts: a SELL
+  the bot could not place, or a stock it already held, is not a missed
+  opportunity and would flatter or damn a gate it says nothing about.
+  `reads_as_too_tight` needs ten scored picks, a win rate over 60% and a
+  positive median excess — it starts a look, it does not win an argument about
+  loosening a risk rule.
 - Use `tenacity` for all API retry logic
 - Pydantic models for all data validation
 

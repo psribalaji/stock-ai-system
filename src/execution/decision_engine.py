@@ -23,6 +23,7 @@ from src.config import get_config
 from src.signals.signal_detector import SignalDetector
 from src.signals.confidence_scorer import ConfidenceScorer, ScoredSignal
 from src.risk.risk_manager import RiskManager, PortfolioState, RiskDecision
+from src.monitoring.near_miss_log import GATE_CONFIDENCE_FLOOR, GATE_REGIME_DOWNTREND, GATE_RISK
 
 
 @dataclass
@@ -66,6 +67,7 @@ class DecisionEngine:
         risk_manager: Optional[RiskManager] = None,
         llm_service=None,
         news_service=None,
+        near_miss_log=None,
     ) -> None:
         """
         Args:
@@ -74,6 +76,10 @@ class DecisionEngine:
             news_service: Optional NewsService for the sentiment term of the
                           confidence score. None means it is built on first use;
                           pass one in tests to keep the scorer off the network.
+            near_miss_log: Optional NearMissLog. Records what this engine
+                          declined and why. It is told AFTER each decision and
+                          never consulted, so it cannot change one; pass None to
+                          record nothing.
         """
         self.config   = get_config()
         self.detector = SignalDetector()
@@ -81,6 +87,65 @@ class DecisionEngine:
         self.risk     = risk_manager or RiskManager()
         self.llm      = llm_service  # None is fine — LLM is enrichment only
         self.news     = news_service
+        self.near_miss = near_miss_log
+
+    def _record_near_miss(self, **kwargs) -> None:
+        """
+        Tell the near-miss log about a pick this engine declined.
+
+        Recording is never allowed to affect trading: no log, or a log that
+        raises, leaves the decision exactly as it was.
+
+        Args:
+            **kwargs: Passed through to NearMissLog.record.
+        """
+        if self.near_miss is None:
+            return
+        try:
+            self.near_miss.record(**kwargs)
+        except Exception as exc:
+            logger.debug(f"[DecisionEngine] Near-miss not recorded: {exc}")
+
+    def _record_confidence_near_misses(
+        self,
+        ticker: str,
+        scored_signals: list[ScoredSignal],
+        entry_price: float,
+    ) -> None:
+        """
+        Record signals that came close to the confidence floor and missed.
+
+        Only the best of them is recorded, and only when it was within
+        analysis.near_miss_confidence_margin of the floor. A signal that scored
+        far below says nothing about the floor being too high, and recording
+        every one would bury the ones that nearly made it.
+
+        Args:
+            ticker: Symbol.
+            scored_signals: Every signal scored this cycle, all of them blocked.
+            entry_price: Price the signal was scored at.
+        """
+        if self.near_miss is None or not scored_signals:
+            return
+
+        floor  = float(getattr(self.config.effective_risk, "min_confidence", 0.0) or 0.0)
+        margin = float(getattr(self.config.analysis, "near_miss_confidence_margin", 0.15))
+        best   = max(scored_signals, key=lambda s: s.confidence)
+        if best.confidence < floor - margin:
+            return
+
+        self._record_near_miss(
+            ticker=ticker,
+            gate=GATE_CONFIDENCE_FLOOR,
+            gate_detail=(
+                f"scored {best.confidence:.3f}, just under the {floor:.2f} needed to trade"
+            ),
+            direction=best.direction,
+            strategy=best.strategy,
+            pattern=getattr(best, "pattern", ""),
+            confidence=best.confidence,
+            price_at_pick=entry_price,
+        )
 
     def _sentiment_for(self, ticker: str) -> Optional[float]:
         """
@@ -168,6 +233,7 @@ class DecisionEngine:
         passed = [s for s in scored_signals if not s.blocked]
         if not passed:
             logger.info(f"[DecisionEngine] All signals blocked (low confidence) for {ticker}")
+            self._record_confidence_near_misses(ticker, scored_signals, entry_price)
             return []
 
         # ── Step 2a: Hard regime gate ─────────────────────────────────
@@ -180,6 +246,17 @@ class DecisionEngine:
                 logger.info(
                     f"[DecisionEngine] {ticker}: market in downtrend — "
                     f"blocking {len(longs)} BUY signal(s) (regime gate)"
+                )
+                best = max(longs, key=lambda s: s.confidence)
+                self._record_near_miss(
+                    ticker=ticker,
+                    gate=GATE_REGIME_DOWNTREND,
+                    gate_detail="the market was below its 200-day average, so no new buys",
+                    direction="BUY",
+                    strategy=best.strategy,
+                    pattern=getattr(best, "pattern", ""),
+                    confidence=best.confidence,
+                    price_at_pick=entry_price,
                 )
             passed = [s for s in passed if s.direction != "BUY"]
             if not passed:
@@ -222,6 +299,22 @@ class DecisionEngine:
             )
             if decision.approved:
                 decisions.append(decision)
+            else:
+                # A risk rule turned it down after it had already cleared
+                # confidence and the regime gate — the closest a pick gets to
+                # being traded without being traded.
+                self._record_near_miss(
+                    ticker=ticker,
+                    gate=GATE_RISK,
+                    gate_detail=decision.block_reason,
+                    direction=decision.direction,
+                    strategy=decision.strategy,
+                    pattern=decision.pattern,
+                    confidence=decision.confidence,
+                    price_at_pick=decision.entry_price or entry_price,
+                    would_stop_at=decision.stop_loss_price or None,
+                    would_target_at=decision.take_profit_price or None,
+                )
 
         logger.info(
             f"[DecisionEngine] {ticker}: {len(decisions)} approved decision(s) "

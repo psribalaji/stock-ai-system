@@ -324,3 +324,40 @@ discovery:
     news:     1.0
     movers:   0.8
     reddit:   0.5
+
+# ══════════════════════════════════════════════════════════════════
+# Looking back at what the bot did NOT do
+# ══════════════════════════════════════════════════════════════════
+# The account shows the trades that happened. A gate that is too tight shows
+# up nowhere: a losing trade is obvious, a winner that was turned down is not.
+# Every scoring cycle records the picks it declined — the gate, the score, the
+# price at the time, and the stop and target the bot's own rules would have
+# used — and the weekly review says, per gate, how many of its blocked picks
+# went on to rise.
+#
+# Recording changes no decision. The gates behave exactly as before and this
+# log is told about them afterwards; nothing in the trading path reads it.
+# Read it on the dashboard under Performance → Missed Trades.
+analysis:
+  near_miss_log_enabled: true
+
+  # Only record a declined signal that came close. A signal scoring 0.20 says
+  # nothing about the floor being too high, and recording every one of them
+  # would bury the ones that nearly made it.
+  near_miss_confidence_margin: 0.15
+
+  # Followed for comparison only. A name here is NEVER traded, approved or
+  # sized by being on this list — it is a measuring stick, so the review can
+  # say how the bot did against stocks it was never going to buy.
+  #
+  # Only for a stock that is NOT already tradeable. PANW was the first name
+  # asked for and it is already in assets.stocks, so it is already scored every
+  # cycle and a gate that turns it down is already recorded with its real
+  # confidence — better than watching it from outside. Adding a tradeable
+  # ticker here fails tests/test_missed_trades.py.
+  missed_trade_watchlist: []
+
+  # What a declined pick is measured against, and how far the weekly summary
+  # looks back.
+  benchmark: "SPY"
+  weekly_summary_days: 7

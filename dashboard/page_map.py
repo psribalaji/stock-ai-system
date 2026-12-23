@@ -46,6 +46,7 @@ PAGES: dict[str, list[tuple[str, str]]] = {
         ("Report Card", "dashboard.views.report_card:render_report_card_page"),
         ("Strategies",
          "dashboard.views.strategy_performance:render_strategy_performance_page"),
+        ("Missed Trades", "dashboard.views.missed_trades:render_missed_trades_page"),
         ("Monitor", "page_monitor"),
         ("Backtest", "dashboard.views.backtest:render_backtest_page"),
         ("Audit Log", "page_audit"),
