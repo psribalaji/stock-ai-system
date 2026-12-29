@@ -443,6 +443,46 @@ class OrderExecutor:
 
         return triggered
 
+    def prune_unheld(self, held: set[str]) -> list[str]:
+        """
+        Drop trailing stops and take-profit targets for positions not held.
+
+        A target outlives the position it was set for: a stop-loss bracket
+        filled at the broker, a SELL recorded on a later cycle, a position
+        closed by hand. On 2026-12-24 a take-profit fired at its target for a
+        stock the account did not hold, and `_exit_position` refused the SELL —
+        correct, but it should never have been asked. The file held targets for
+        five times as many tickers as there were positions.
+
+        An exit path already clears both for the ticker it closes; this catches
+        what leaked past, so an exit that was never seen cannot fire months
+        later against a stock the account does not own.
+
+        Args:
+            held: Tickers the broker currently reports a position in. MUST be
+                the real answer — an empty set from a failed read would clear
+                every target, so the caller checks before calling.
+
+        Returns:
+            The tickers whose protection was dropped, for the caller to log.
+        """
+        dropped = sorted(
+            (set(self._trailing_stops) | set(self._take_profits)) - set(held)
+        )
+        if not dropped:
+            return []
+
+        for ticker in dropped:
+            self._trailing_stops.pop(ticker, None)
+            self._take_profits.pop(ticker, None)
+        self._save_trailing_stops()
+        self._save_take_profits()
+        logger.info(
+            f"[OrderExecutor] Dropped stale protection for {len(dropped)} "
+            f"no longer held: {', '.join(dropped)}"
+        )
+        return dropped
+
     def get_take_profit(self, ticker: str) -> Optional[float]:
         """Get take-profit target for a ticker, or None."""
         return self._take_profits.get(ticker)

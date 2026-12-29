@@ -213,6 +213,9 @@ class TestOneClientForTheWholeAccount:
             "get_recent_bars", "get_daily_bars_multi", "get_latest_price",
             "stream_bars",
             "submit_market_order", "wait_for_fill", "get_last_filled_sell",
+            # The venue's trading calendar: it goes to the trading client but
+            # returns no account state — the same answer for every account.
+            "get_market_calendar",
         }
         public = {
             name for name, member in vars(AlpacaClient).items()

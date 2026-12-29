@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
+from types import SimpleNamespace
 
 from src.monitoring.model_monitor import (
     DriftAlert,
@@ -451,55 +452,140 @@ class TestSchedulerJobs:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class TestMarketHoursHelper:
+    """
+    The gate now asks the venue instead of assuming weekday + 9:30-16:00.
+
+    The three tests that mocked the clock and asserted on weekday numbers were
+    pinning that assumption, which is the bug: Christmas Day is a weekday and
+    2026-12-24 shut at 13:00 ET. They are replaced by tests of the contract —
+    open only inside a session the venue lists — against an injected calendar,
+    so the suite still opens no socket.
+    """
+
+    @staticmethod
+    def _calendar_with(sessions):
+        """A MarketCalendar answering from a fixed list of (day, open, close)."""
+        from datetime import date as _date, time as _time
+        from src.scheduler.market_calendar import MarketCalendar
+
+        class _Entry:
+            def __init__(self, day, o, c):
+                self.date, self.open, self.close = day, o, c
+
+        entries = [
+            _Entry(_date.fromisoformat(d), _time(*o), _time(*c))
+            for d, o, c in sessions
+        ]
+        return MarketCalendar(fetch=lambda start, end: entries)
+
+    @staticmethod
+    def _at(moment, calendar, monkeypatch, force=False):
+        """Run _is_market_hours() as if it were `moment`, against `calendar`."""
+        from datetime import datetime as _datetime
+        import src.scheduler.scheduler as sched
+
+        class _Frozen(_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment.astimezone(tz) if tz else moment
+
+        monkeypatch.setattr(sched, "datetime", _Frozen)
+        monkeypatch.setattr(sched, "_CALENDAR", calendar)
+        monkeypatch.setattr(
+            sched, "get_config",
+            lambda *a, **k: SimpleNamespace(schedule=SimpleNamespace(force_market_hours=force)),
+        )
+        return sched._is_market_hours()
 
     def test_is_market_hours_returns_bool(self):
         result = _is_market_hours()
         assert isinstance(result, bool)
 
-    def test_weekday_open_is_market_hours(self):
+    def test_inside_a_listed_session_is_market_hours(self, monkeypatch):
+        from datetime import datetime
         from zoneinfo import ZoneInfo
-        ET = ZoneInfo("America/New_York")
-        with patch("src.scheduler.scheduler.datetime") as mock_dt:
-            # Monday 10:00 ET
-            mock_now = MagicMock()
-            mock_now.weekday.return_value = 0
-            from datetime import time
-            mock_now.time.return_value = time(10, 0)
-            mock_dt.now.return_value = mock_now
-            assert _is_market_hours() is True
 
-    def test_weekend_is_not_market_hours(self):
-        with patch("src.scheduler.scheduler.datetime") as mock_dt:
-            mock_now = MagicMock()
-            mock_now.weekday.return_value = 6  # Sunday
-            mock_dt.now.return_value = mock_now
-            assert _is_market_hours() is False
+        cal = self._calendar_with([("2026-12-28", (9, 30), (16, 0))])
+        at = datetime(2026, 12, 28, 10, 0, tzinfo=ZoneInfo("America/New_York"))
 
-    def test_force_market_hours_bypasses_check(self):
-        """force_market_hours=True should make _is_market_hours() return True always."""
-        with patch("src.scheduler.scheduler.datetime") as mock_dt, \
-             patch("src.scheduler.scheduler.get_config") as mock_cfg:
-            # Sunday midnight — normally False
-            mock_now = MagicMock()
-            mock_now.weekday.return_value = 6
-            mock_dt.now.return_value = mock_now
-            mock_cfg.return_value.schedule.force_market_hours = True
-            assert _is_market_hours() is True
+        assert self._at(at, cal, monkeypatch) is True
 
-    def test_force_market_hours_false_respects_hours(self):
-        """force_market_hours=False should respect normal market hours."""
-        with patch("src.scheduler.scheduler.datetime") as mock_dt, \
-             patch("src.scheduler.scheduler.get_config") as mock_cfg:
-            mock_now = MagicMock()
-            mock_now.weekday.return_value = 6  # Sunday
-            mock_dt.now.return_value = mock_now
-            mock_cfg.return_value.schedule.force_market_hours = False
-            assert _is_market_hours() is False
+    def test_a_weekend_is_not_market_hours(self, monkeypatch):
+        """Sunday the 27th: the venue lists no session, so neither do we."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
 
+        cal = self._calendar_with([("2026-12-28", (9, 30), (16, 0))])
+        at = datetime(2026, 12, 27, 12, 0, tzinfo=ZoneInfo("America/New_York"))
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Dashboard — importability (no Streamlit server needed)
-# ══════════════════════════════════════════════════════════════════════════════
+        assert self._at(at, cal, monkeypatch) is False
+
+    def test_a_holiday_on_a_weekday_is_not_market_hours(self, monkeypatch):
+        """
+        Christmas Day 2026 was a Friday. The old check saw a weekday inside the
+        window and ran thirteen scoring cycles against a shut market.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        cal = self._calendar_with([
+            ("2026-12-24", (9, 30), (13, 0)),
+            ("2026-12-28", (9, 30), (16, 0)),
+        ])
+        at = datetime(2026, 12, 25, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+
+        assert self._at(at, cal, monkeypatch) is False
+
+    def test_after_an_early_close_is_not_market_hours(self, monkeypatch):
+        """
+        2026-12-24 shut at 13:00 ET. The old check kept going to 16:00, and the
+        bot ran six more cycles after the close.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        cal = self._calendar_with([("2026-12-24", (9, 30), (13, 0))])
+        ET_ = ZoneInfo("America/New_York")
+
+        assert self._at(datetime(2026, 12, 24, 12, 30, tzinfo=ET_), cal, monkeypatch) is True
+        assert self._at(datetime(2026, 12, 24, 14, 30, tzinfo=ET_), cal, monkeypatch) is False
+
+    def test_an_unreadable_calendar_stands_down(self, monkeypatch):
+        """
+        Not knowing is not the same as being open. Assuming a session places
+        real orders on a holiday, so the unknown answer is False.
+        """
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from src.scheduler.market_calendar import MarketCalendar
+
+        def _boom(start, end):
+            raise ConnectionError("calendar endpoint unreachable")
+
+        cal = MarketCalendar(fetch=_boom)
+        at = datetime(2026, 12, 28, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+
+        assert self._at(at, cal, monkeypatch) is False
+
+    def test_force_market_hours_bypasses_check(self, monkeypatch):
+        """The one deliberate override, for simulation: it ignores the calendar."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        cal = self._calendar_with([("2026-12-28", (9, 30), (16, 0))])
+        at = datetime(2026, 12, 27, 3, 0, tzinfo=ZoneInfo("America/New_York"))
+
+        assert self._at(at, cal, monkeypatch, force=True) is True
+
+    def test_force_market_hours_false_respects_the_calendar(self, monkeypatch):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        cal = self._calendar_with([("2026-12-28", (9, 30), (16, 0))])
+        at = datetime(2026, 12, 27, 3, 0, tzinfo=ZoneInfo("America/New_York"))
+
+        assert self._at(at, cal, monkeypatch, force=False) is False
+
 
 class TestDashboardImport:
 
