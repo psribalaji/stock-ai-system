@@ -420,6 +420,31 @@ class AlpacaClient:
             logger.warning(f"Could not fetch latest price for {ticker}: {e}")
             return None
 
+    @retry(stop=stop_after_attempt(2), wait=wait_exponential(min=1, max=4))
+    def get_market_calendar(self, start, end) -> list:
+        """
+        Fetch the venue's trading calendar for a range of days.
+
+        Asks the exchange when it is open rather than assuming weekdays from
+        9:30 to 16:00 — holidays and early closes are the venue's to declare.
+        Errors are raised, not swallowed: the caller must be able to tell "shut"
+        from "could not be read", and a guessed trading day places real orders.
+
+        Args:
+            start: First day to ask about (date).
+            end: Last day to ask about (date).
+
+        Returns:
+            The calendar entries in the range, each carrying date, open and
+            close. A day with no entry is a day with no session.
+        """
+        from alpaca.trading.requests import GetCalendarRequest
+
+        entries = self._trading_client.get_calendar(
+            filters=GetCalendarRequest(start=start, end=end)
+        )
+        return list(entries or [])
+
     # ── ORDER EXECUTION ──────────────────────────────────────────
 
     @retry(stop=stop_after_attempt(2), wait=wait_exponential(min=1, max=4))

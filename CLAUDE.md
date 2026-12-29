@@ -372,6 +372,49 @@ check reports nothing. The 10%/7 values came from a 2026-10-22 backtest; see the
   the stored row carries it — because for over 38,000 scores the parameter was
   never passed at all, the multiplier read exactly 1.00 every time, and a dead
   input was indistinguishable from a working one.
+- **Whether the market is open is the venue's answer, not a weekday test.**
+  `src/scheduler/market_calendar.py` reads Alpaca's own calendar and
+  `_is_market_hours()` asks it. The old check was `weekday() < 5` and a fixed
+  9:30-16:00, which is wrong on two kinds of day and was wrong on both in the
+  same week: Friday 2026-12-25 was Christmas Day, a weekday with the market
+  shut, and the bot ran thirteen full scoring cycles and recorded seventy
+  declined picks dated that day; Thursday 2026-12-24 shut at 13:00 ET and the
+  bot ran six more cycles after the close, to 20:32 UTC. Nothing was approved
+  either day, so no order went out after a close — luck, not design. No holiday
+  table is kept here and none is guessed: a guessed trading day is a fallback
+  like any other, and this one places real orders on a holiday. A calendar that
+  cannot be read therefore means NOT KNOWN, and the gate stands down with a
+  warning rather than assuming a session; once a fetch has succeeded its
+  answers are cached for the day, so a blip at Alpaca mid-session does not stop
+  trading and only a cold start with no successful fetch halts it.
+  `schedule.force_market_hours` still overrides everything, for simulation.
+  The same calendar counts how old a price is: the staleness audit measures
+  TRADING SESSIONS, not calendar days. Its threshold was 3 calendar days,
+  commented "allow weekends (Sat+Sun = 2 days gap)", so the first session after
+  a holiday weekend put every ticker 4 days behind and all 306 tripped it — a
+  critical alert to a phone on a healthy Monday, when the Thursday close was
+  the most recent close in existence. One session behind is normal: the sync
+  runs pre-market, so during a session the newest stored close is the previous
+  session's. Without a calendar the audit reports nothing rather than guessing,
+  since a false all-clear is worse than a false alarm.
+- Protection for a position outlives the position unless something clears it.
+  `OrderExecutor.prune_unheld(held)` drops trailing stops and take-profit
+  targets for tickers the broker no longer reports, and `job_position_check`
+  calls it each cycle. On 2026-12-24 a take-profit hit its target for a stock
+  the account did not hold and `_exit_position` refused the SELL — correct, but
+  it should never have been asked; the file held targets for five times as many
+  tickers as there were positions. It is called ONLY on a non-empty positions read, because an empty
+  list is also what a transient broker error looks like and acting on it would
+  clear the protection on every position actually held — the same caution the
+  broker-closed reconciliation beside it already takes.
+- A test that cannot fail is worse than no test. `job_missed_trade_review`
+  catches everything and logs it, so the test asserting it "does not raise"
+  passed for the whole time the job was dead — it died every Sunday on
+  `name 'timezone' is not defined`, a name `scheduler.py` never imported. A
+  test for a job that swallows its own failures watches `logger.error`, and it
+  must get far enough to reach the failure: this one returned at
+  `if log.empty`, which is what the near-miss log reads as under the test
+  guard, so it stopped before the bug every time. Feed such a job a row.
 - The recurring scheduler jobs are anchored to the clock, not to process
   start: `TradingScheduler._every()` turns an interval into
   `CronTrigger(minute="*/N")` via `clock_aligned_trigger()`, so a deploy

@@ -16,7 +16,7 @@ Usage:
 """
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, List, Optional
 
 import pandas as pd
@@ -31,6 +31,7 @@ from src.ingestion.storage import ParquetStore
 from src.execution.decision_engine import DecisionEngine
 from src.risk.risk_manager import PortfolioState
 from src.monitoring.model_monitor import ModelMonitor, DriftReport
+from src.scheduler.market_calendar import CalendarUnavailable, MarketCalendar
 
 
 ET = ZoneInfo("America/New_York")
@@ -83,16 +84,44 @@ def _is_weekend() -> bool:
     return datetime.now(ET).weekday() >= 5
 
 
+_CALENDAR = MarketCalendar()
+
+
+def market_calendar() -> MarketCalendar:
+    """The process's calendar, so one fetch serves every job."""
+    return _CALENDAR
+
+
 def _is_market_hours() -> bool:
-    """Return True if current ET time is within regular market hours (Mon–Fri).
-    Always returns True when schedule.force_market_hours is enabled (simulation mode)."""
+    """
+    Return True only when the venue says the market is open right now.
+
+    The answer comes from Alpaca's calendar, not from a weekday test and a
+    fixed window: Christmas Day is a weekday, and 2026-12-24 shut at 13:00 ET.
+    Both were treated as full sessions, and the bot scored through them.
+
+    A calendar that cannot be read means the question is UNANSWERED, and this
+    returns False with a warning — standing down on an unknown rather than
+    assuming a session, because assuming one places real orders on a holiday.
+    Once a fetch has succeeded its answers are cached for the day, so a blip at
+    Alpaca mid-session does not stop trading.
+
+    Always returns True when schedule.force_market_hours is enabled
+    (simulation mode), which is the one deliberate override.
+
+    Returns:
+        True if an order placed now would reach an open market.
+    """
     cfg = get_config()
     if cfg.schedule.force_market_hours:
         return True
-    now = datetime.now(ET)
-    if now.weekday() >= 5:   # Saturday=5, Sunday=6
+    try:
+        return _CALENDAR.is_open(datetime.now(ET))
+    except CalendarUnavailable as exc:
+        logger.warning(
+            f"[Scheduler] Standing down — cannot tell whether the market is open: {exc}"
+        )
         return False
-    return _MARKET_OPEN <= now.time() <= _MARKET_CLOSE
 
 
 class TradingScheduler:
@@ -356,20 +385,42 @@ class TradingScheduler:
             import pandas as pd
             from datetime import date as _date
             from src.config import get_config as _get_config
-            stale_threshold_days = 3  # allow weekends (Sat+Sun = 2 days gap)
+            # Measured in SESSIONS, not calendar days. The old threshold was 3
+            # calendar days with the comment "allow weekends (Sat+Sun = 2 days
+            # gap)", so the first session after a holiday weekend put every
+            # ticker 4 days behind and all 306 tripped it — a critical alert on
+            # a Monday morning with nothing wrong and no data missing, because
+            # the Thursday close WAS the most recent close in existence.
+            # One session behind is normal: the sync runs pre-market, so during
+            # a session the newest stored close is the previous session's.
+            stale_threshold_sessions = 2
             auto_ignore_days     = 30 # discovery tickers with no data this long → ignore
             stale_after_sync = []
             config_tickers = set(_get_config().assets.all_tradeable)
+            today = _date.today()
 
             for ticker in tickers:
                 df = self.store.load_ohlcv(ticker)
                 if df.empty:
                     days_old = 999
+                    sessions_old = 999
                 else:
                     latest   = pd.to_datetime(df["timestamp"]).max().date()
-                    days_old = (_date.today() - latest).days
+                    days_old = (today - latest).days
+                    try:
+                        sessions_old = _CALENDAR.trading_days_between(latest, today)
+                    except CalendarUnavailable as cal_exc:
+                        # Without the calendar this cannot be judged. Say so once
+                        # and judge nothing: a guessed session count is the same
+                        # mistake in the other direction, and a false "all clear"
+                        # is worse than a false alarm.
+                        logger.warning(
+                            f"[Scheduler] Staleness audit skipped — {cal_exc}"
+                        )
+                        stale_after_sync = []
+                        break
 
-                if days_old <= stale_threshold_days:
+                if sessions_old <= stale_threshold_sessions:
                     continue
 
                 # Auto-ignore permanently-stale discovery tickers
@@ -395,11 +446,15 @@ class TradingScheduler:
                     except Exception as ign_exc:
                         logger.warning(f"[Scheduler] Could not auto-ignore {ticker}: {ign_exc}")
 
-                suffix = "(no data)" if df.empty else f"({days_old}d)"
+                suffix = (
+                    "(no data)" if df.empty
+                    else f"({sessions_old} session(s) behind, last close {days_old}d ago)"
+                )
                 stale_after_sync.append(f"{ticker}{suffix}")
 
             if stale_after_sync:
-                msg = (f"⚠️ DATA STALENESS ALERT: {len(stale_after_sync)} tickers still stale after sync — "
+                msg = (f"⚠️ DATA STALENESS ALERT: {len(stale_after_sync)} tickers more than "
+                       f"{stale_threshold_sessions} trading sessions behind after sync — "
                        f"signals will use old prices!\n{', '.join(stale_after_sync)}")
                 logger.error(f"[Scheduler] {msg}")
                 try:
@@ -550,6 +605,19 @@ class TradingScheduler:
             positions     = alpaca._trading_client.get_all_positions()
             open_tickers  = {p.symbol for p in positions}
             stop_pct      = self.config.effective_risk.stop_loss_pct  # live: 0.06, paper: 0.07
+
+            # ── Drop protection for positions that are no longer held ─────────
+            # Only on a non-empty read: an empty positions list is also what a
+            # transient broker error looks like, and acting on it would clear
+            # the protection on every position actually held. The same caution
+            # guards the broker-closed reconciliation just below.
+            if positions and self.executor is not None:
+                try:
+                    self.executor.prune_unheld(open_tickers)
+                except Exception as prune_exc:
+                    logger.warning(
+                        f"[Scheduler] Could not drop stale protection: {prune_exc}"
+                    )
 
             # ── Detect broker-closed positions (Alpaca filled a stop/TP bracket) ──
             # Any ticker with an open audit BUY that's no longer in Alpaca positions
